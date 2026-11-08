@@ -15,24 +15,40 @@ needed at runtime.
   likes, members, follows, shares).
 - **HTTP 429 & connection resilience** — automatic fallback to HTML room scraping if
   TikTok rate-limits the room API, plus exponential backoff with jitter on reconnects.
-- **Local neural TTS** — KittenTTS mini 0.8 ONNX, 24 kHz, eight expressive voices,
-  adjustable speed, CPU inference.
-- **In-app model manager** — download and activate neural models directly inside the
-  desktop or mobile UI without needing command-line tools.
-- **Spoken language & mixed-language synthesis** — choose `auto` (English / Ukrainian), English (local
-  KittenTTS), or Ukrainian (Microsoft Edge online). In `auto` mode, mixed-script sentences
-  (e.g. English + Ukrainian words) are seamlessly split, synthesized with their matching voices,
-  and chained into a unified audio utterance.
-- **Readable chat** — emote/mention stripping, URL and repeat collapsing, blacklist,
-  transliteration, per-user cooldown, length limit, `{user}` / `{text}` templates.
+- **Local neural TTS & zero-config startup** — KittenTTS mini 0.8 ONNX (24 kHz, eight
+  expressive voices, adjustable speed, CPU inference) comes bundled in desktop release
+  installers and can also be downloaded or switched in-app with live progress feedback.
+  If local weights are unavailable, Yapper automatically falls back to neural Edge TTS
+  voices instead of a mock tone.
+- **Built-in LAN Web Server (on by default)** — the desktop app automatically starts the
+  LAN web server in the background on port `8787` (`lanServerEnabled: true`), detects your
+  machine's LAN IPv4 address (`http://<lan-ip>:8787`), and provides one-click copy in the
+  top bar and **App settings** for your phone browser or OBS Browser Source. You can toggle
+  the LAN server on or off anytime directly in the UI, or run headless with `--server`.
+- **Self-contained single binary** — the compiled web UI is embedded directly inside the
+  Rust executable, so both the desktop LAN server and `--server` headless mode work out of
+  the box from any directory with zero external static files required.
+- **Spoken language & parallel mixed-language synthesis** — choose `auto` (`UK + EN`),
+  English (local KittenTTS), or Ukrainian (Microsoft Edge neural voices `Polina` / `Ostap`).
+  In `auto` mode, mixed-script sentences (e.g. English + Ukrainian words in the same
+  message) are split by script, synthesized concurrently in parallel with their respective
+  engines (KittenTTS for English, Edge TTS for Ukrainian), silence-trimmed (`35 ms`), and
+  stitched into a single fluid audio utterance.
+- **Bilingual UI (`EN` / `UA`)** — switch the dashboard interface language between English
+  and Ukrainian (`EN` | `UA`) at any time from the top bar or **App settings**.
+- **Readable chat & TikTok emote stripping** — automatically strips bracketed TikTok
+  emote codes (`[laugh]`, `[cry]`, `[smile]`, etc.) so they are never read aloud, collapses
+  URLs and repeated characters, supports user/word blacklists, transliteration, per-user
+  cooldowns, length limits, and `{user}` / `{text}` templates.
 - **Gift announcements** — reads gift streaks with `{user}`, `{gift}`, `{count}`,
   minimum diamond filter.
 - **Bounded priority queue** — chat and gifts in two lanes, newest kept when full,
   pause / skip / clear, one utterance at a time.
 - **Cross-platform** — native desktop Tauri app (Windows, macOS, Linux), Android mobile app
-  (~32 MB optimized APK), or `--server` headless LAN mode with browser dashboard.
-- **Plays everywhere** — Web Audio playback in the browser and Tauri webview; an explicit
-  acknowledgement drives the queue so audio and state stay in sync.
+  (~33 MB optimized APK), or `--server` headless LAN mode with browser dashboard.
+- **Plays everywhere** — Web Audio playback in the browser and Tauri webview (plus
+  hardware-direct `AudioTrack` on Android); an explicit acknowledgement drives the queue so
+  audio and state stay in sync.
 
 ## Workspace layout
 
@@ -82,8 +98,10 @@ curl -LO https://huggingface.co/KittenML/kitten-tts-mini-0.8/resolve/main/config
 
 Yapper searches, in order: `YAPPER_MODEL_DIR`, the `modelDir` value in the config,
 `<data dir>/models/kitten-tts-mini-0.8`, `./models/kitten-tts-mini-0.8`, `./models`, and
-next to the executable. Without a model it falls back to a quiet test tone so the UI and
-chat flow can still be exercised.
+bundled resources next to the executable. Official desktop release installers bundle
+`kitten-tts-mini-0.8` out of the box. If local model weights are not installed, Yapper
+automatically falls back to neural Edge TTS voices (or lets you download the local model
+on demand from the UI).
 
 ### Spoken language
 
@@ -92,8 +110,8 @@ voiced:
 
 | Setting | Behavior |
 | --- | --- |
-| `auto` (default) | Intelligently routes languages: Latin messages use the local Kitten voice; Cyrillic messages use a Ukrainian Edge voice. Mixed sentences (e.g. *"Hello friend це гарний стрім"*) are split into language chunks and voiced with their respective engines in a single continuous utterance. |
-| `en` | Everything is spoken by the local Kitten voice (non-Latin scripts are transliterated for speech). |
+| `auto` (default) | Intelligently routes languages: Latin words use the local KittenTTS voice; Cyrillic words use a Ukrainian Edge neural voice. Mixed sentences (e.g. *"Test multiple мови в одному sentence"*) are split by script, synthesized concurrently in parallel by both engines, silence-trimmed (`35 ms`), and stitched into a single continuous utterance. |
+| `en` | Everything is spoken by the local KittenTTS voice (non-Latin scripts are transliterated to phonetic Latin for speech). |
 | `uk` | Everything is spoken by a Microsoft Edge Ukrainian neural voice (`Polina` / `Ostap`) over the internet — no API key, no login. |
 
 Chat is always displayed in its original script; transliteration only ever affects the
@@ -120,25 +138,38 @@ cargo tauri build                  # platform bundles
 Without the Tauri CLI, `cargo run -p tiktok-tts-app` from the repository root launches the
 same development window. The desktop build is the default feature set (`desktop` + `onnx`).
 
-## Headless LAN server
+## LAN Web Server (Built-In & Headless Modes)
 
-A server-only binary (no Tauri) is useful for a streaming PC or a small box on the LAN:
+### Automatic Background LAN Server (Default in Desktop App)
+
+When you launch the Yapper desktop app, the LAN web server starts automatically in the
+background on port `8787` (`lanServerEnabled: true` by default):
+
+- Look at the top bar (`LAN: http://<your-lan-ip>:8787`) or open **App settings** to see
+  your detected local network URL.
+- **Click the LAN URL box** (or the top-bar badge) to copy the URL to your clipboard with
+  one click, then open it on your phone browser or add it as an **OBS Browser Source**.
+- To disable the background LAN server, uncheck **Enable LAN Web Server** in **App settings**
+  (takes effect on next launch or stored in `config.json`).
+
+### Headless `--server` Mode
+
+You can also run Yapper as a headless LAN server without opening a desktop window (either
+using the installed release binary with `--server` or building a server-only binary):
 
 ```bash
+# Using the standard release binary:
+./target/release/tiktok-tts-app --server --port 8787
+
+# Or building a dedicated headless binary without Tauri:
 cargo build -p tiktok-tts-app --release --no-default-features --features onnx
 ./target/release/tiktok-tts-app --server --port 8787
 ```
 
-The same binary built with default features also accepts `--server`:
-
-```bash
-cargo build -p tiktok-tts-app --release
-./target/release/tiktok-tts-app --server
-```
-
-Open `http://<host>:8787`. The UI is served from `ui/dist` (searched relative to the
-executable and the working directory); set `YAPPER_UI_DIR` to override it. Connect,
-change the voice, and watch the queue from any browser on the network.
+Open `http://<lan-ip>:8787` (printed to the console on startup). Because the compiled UI is
+embedded directly into the executable, `tiktok-tts-app --server` works as a standalone
+binary from any folder without needing `ui/dist` on disk (though setting `YAPPER_UI_DIR` or
+placing `ui/dist` next to the binary overrides the embedded assets for development).
 
 Server flags:
 
@@ -173,7 +204,7 @@ All responses are the same application state object the UI renders.
 | `POST` | `/api/connect` | `{"username":"creator"}` |
 | `POST` | `/api/disconnect` | — |
 | `POST` | `/api/settings` | `TtsSettings` JSON |
-| `POST` | `/api/config` | `{"queueCapacity":15,"autoConnect":false,"serverPort":8787}` |
+| `POST` | `/api/config` | `{"queueCapacity":15,"autoConnect":false,"serverPort":8787,"lanServerEnabled":true}` |
 | `POST` | `/api/speak` | `{"text":"Hello"}` |
 | `POST` | `/api/queue/skip` | — |
 | `POST` | `/api/queue/clear` | — |
@@ -210,16 +241,18 @@ Settings JSON (all fields optional when omitted by clients):
 
 ## Configuration
 
-Settings, the last username, queue capacity, auto-connect and server port live in
-`config.json` in the data directory. Queue capacity and auto-connect can be changed live
-from **App settings** in the UI; the server port applies the next time server mode starts.
-The file is written atomically and can be edited while Yapper is stopped:
+Settings, the last username, queue capacity, auto-connect, server port, and LAN server
+toggle live in `config.json` in the data directory. Queue capacity, auto-connect, and the
+LAN server toggle (`lanServerEnabled`) can be changed from **App settings** in the UI; the
+server port applies the next time server mode starts. The file is written atomically and
+can be edited while Yapper is stopped:
 
 ```json
 {
   "username": "creator",
   "autoConnect": false,
   "serverPort": 8787,
+  "lanServerEnabled": true,
   "queueCapacity": 15,
   "modelDir": null,
   "settings": {
@@ -266,7 +299,7 @@ Prerequisites:
 powershell -ExecutionPolicy Bypass -File .\.agents\skills\android-apk-build\scripts\build-apk.ps1
 ```
 
-The script automatically builds the frontend, cross-compiles the Rust release `cdylib`, bundles `libc++_shared.so`, runs Gradle assembly, and copies the signed APK to `release/yapper-v0.0.2-arm64.apk`.
+The script automatically builds the frontend, cross-compiles the Rust release `cdylib`, bundles `libc++_shared.so`, runs Gradle assembly, and copies the signed APK to `release/yapper-v0.0.4-arm64.apk`.
 
 #### Manual Step-by-Step Build
 
@@ -297,7 +330,7 @@ cd apps\tiktok-tts-app\gen\android
 cd ..\..\..
 ```
 
-The resulting signed APK is saved to `apps/tiktok-tts-app/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk` and copied to `release/yapper-v0.0.2-arm64.apk`.
+The resulting signed APK is saved to `apps/tiktok-tts-app/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk` and copied to `release/yapper-v0.0.4-arm64.apk`.
 
 
 ## Releases and CI
@@ -307,7 +340,7 @@ The resulting signed APK is saved to `apps/tiktok-tts-app/gen/android/app/build/
 Ubuntu 24.04 because the prebuilt ONNX Runtime requires glibc 2.38 or newer.
 
 The workflow only builds when the pushed commit message contains the version from
-`Cargo.toml` (for example `Release v0.0.2`) or when a matching `v<version>` tag is pushed.
+`Cargo.toml` (for example `Release v0.0.4`) or when a matching `v<version>` tag is pushed.
 `workflow_dispatch` always builds. Tags additionally publish a GitHub release with every
 artifact. The version gate fails early if `Cargo.toml`, `tauri.conf.json`, or the UI
 package versions disagree.
@@ -316,10 +349,10 @@ To cut a release:
 
 ```bash
 # bump the version in Cargo.toml, tauri.conf.json, ui/package.json and ui/package-lock.json
-git commit -am "Release v0.0.2"
+git commit -am "Release v0.0.4"
 git push origin main
-git tag -a v0.0.2 -m "Yapper v0.0.2"
-git push origin v0.0.2
+git tag -a v0.0.4 -m "Yapper v0.0.4"
+git push origin v0.0.4
 ```
 
 The Android artifact is a debug-signed APK for testing; configure a keystore to sign a

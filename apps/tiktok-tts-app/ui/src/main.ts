@@ -1,4 +1,5 @@
 import "./style.css";
+import { detectInitialUiLang, I18N, saveUiLang, type UiLang } from "./i18n";
 import { Player } from "./player";
 import { Transport } from "./transport";
 import type {
@@ -6,7 +7,6 @@ import type {
   AppConfig,
   AppStateDto,
   ConnStatus,
-  ModelDto,
   ModelProgressEvent,
   ServerEvent,
   TtsSettings,
@@ -25,7 +25,6 @@ const FALLBACK_VOICES = [
 
 const UKRAINIAN_VOICES = ["uk-UA-PolinaNeural", "uk-UA-OstapNeural"];
 const LANGUAGE_AUTO = "auto";
-const LANGUAGE_EN = "en";
 const LANGUAGE_UK = "uk";
 
 interface FeedEntry extends ActivityEvent {
@@ -35,6 +34,7 @@ interface FeedEntry extends ActivityEvent {
 const transport = new Transport();
 const player = new Player();
 
+let uiLang: UiLang = detectInitialUiLang();
 let state: AppStateDto | null = null;
 let feed: FeedEntry[] = [];
 let feedFilter: "all" | "chat" | "gift" = "all";
@@ -50,10 +50,16 @@ let playing: { id: number; durationMs: number } | null = null;
 let currentSeq: number | null = null;
 let lastStatus: ConnStatus | null = null;
 let toastTimer: number | undefined;
+let copyFeedbackTimer: number | undefined;
+let lanUrlCopied = false;
 const downloadingModels: Record<string, ModelProgressEvent> = {};
 let modelsExpanded = false;
 let switchingModelId: string | null = null;
 let deletingModelId: string | null = null;
+
+function t() {
+  return I18N[uiLang];
+}
 
 const root = document.querySelector<HTMLDivElement>("#app");
 if (!root) throw new Error("missing #app");
@@ -63,6 +69,7 @@ const $ = <T extends HTMLElement>(selector: string): T =>
   document.querySelector(selector) as T;
 
 bind();
+applyUiLanguageTexts();
 void boot();
 
 async function boot(): Promise<void> {
@@ -84,14 +91,165 @@ async function boot(): Promise<void> {
   }
 }
 
+function setUiLanguage(nextLang: UiLang): void {
+  if (uiLang === nextLang) return;
+  uiLang = nextLang;
+  saveUiLang(uiLang);
+  document.documentElement.lang = uiLang;
+  applyUiLanguageTexts();
+  render();
+}
+
+function applyUiLanguageTexts(): void {
+  const tr = t();
+  document.documentElement.lang = uiLang;
+
+  $("#brand-sub").textContent = tr.brandSub;
+  $<HTMLButtonElement>("#ui-lang-en").classList.toggle("is-active", uiLang === "en");
+  $<HTMLButtonElement>("#ui-lang-uk").classList.toggle("is-active", uiLang === "uk");
+  const uiSelect = document.querySelector<HTMLSelectElement>("#ui-language");
+  if (uiSelect && uiSelect.value !== uiLang) {
+    uiSelect.value = uiLang;
+  }
+
+  // Connect card
+  $("#connect-title").textContent = tr.connect.title;
+  $("#connect-anon-hint").textContent = tr.connect.anonHint;
+  const userInp = $<HTMLInputElement>("#username");
+  userInp.placeholder = tr.connect.placeholder;
+  userInp.setAttribute("aria-label", tr.connect.ariaUsername);
+
+  // Voice card
+  $("#voice-title").textContent = tr.voice.title;
+  $("#spoken-language-label").textContent = tr.voice.spokenLanguage;
+  const langSelect = $<HTMLSelectElement>("#language");
+  const optAuto = langSelect.querySelector<HTMLOptionElement>('option[value="auto"]');
+  const optUk = langSelect.querySelector<HTMLOptionElement>('option[value="uk"]');
+  const optEn = langSelect.querySelector<HTMLOptionElement>('option[value="en"]');
+  if (optAuto) optAuto.textContent = tr.voice.langAuto;
+  if (optUk) optUk.textContent = tr.voice.langUk;
+  if (optEn) optEn.textContent = tr.voice.langEn;
+
+  $("#voice-select-label").textContent = tr.voice.voiceLabel;
+  $("#speed-label-text").textContent = tr.voice.speedLabel;
+  $("#volume-label-text").textContent = tr.voice.volumeLabel;
+  $("#models-title-text").textContent = tr.voice.localModelsTitle;
+  $("#mock-warning-title").textContent = tr.voice.mockWarningTitle;
+  $("#mock-warning-body").textContent = tr.voice.mockWarningBody;
+  $<HTMLInputElement>("#test-text").placeholder = tr.voice.testPlaceholder;
+  $("#speak-btn").textContent = tr.voice.btnSpeak;
+
+  // Filters card
+  $("#filters-title").textContent = tr.filters.title;
+  if (!settingsDirty && !saving) {
+    $("#save-hint").textContent = tr.saveState.saved;
+  }
+  $("#chat-template-label").textContent = tr.filters.chatTemplate;
+  $("#chat-placeholders-label").textContent = tr.filters.placeholders;
+  $("#gift-template-label").textContent = tr.filters.giftTemplate;
+  $("#gift-placeholders-label").textContent = tr.filters.placeholders;
+  $("#max-chars-label").textContent = tr.filters.maxChars;
+  $("#cooldown-label").textContent = tr.filters.cooldown;
+  $("#read-gifts-label").textContent = tr.filters.readGifts;
+  $("#transliterate-label").textContent = tr.filters.transliterate;
+  $("#min-gift-label").textContent = tr.filters.minGiftDiamonds;
+  $("#blacklist-label").textContent = tr.filters.blacklist;
+  $<HTMLTextAreaElement>("#blacklist").placeholder = tr.filters.blacklistPlaceholder;
+
+  // App settings card
+  $("#app-settings-title").textContent = tr.appSettings.title;
+  if (!appConfigDirty && !savingAppConfig) {
+    $("#app-save-hint").textContent = tr.saveState.saved;
+  }
+  $("#ui-language-label").textContent = tr.appSettings.uiLanguage;
+  $("#queue-capacity-label").textContent = tr.appSettings.queueCapacity;
+  $("#server-port-label").textContent = tr.appSettings.serverPort;
+  $("#auto-connect-label").textContent = tr.appSettings.autoConnect;
+  $("#lan-enabled-label").textContent = tr.appSettings.enableLan;
+  $("#lan-url-label").textContent = tr.appSettings.lanUrlLabel;
+  $("#lan-copy-badge").textContent = lanUrlCopied
+    ? tr.appSettings.copied
+    : tr.appSettings.clickToCopy;
+
+  // Right column cards
+  $("#now-title").textContent = tr.now.title;
+  $("#skip-btn").textContent = tr.now.skip;
+  $("#queue-title-text").textContent = tr.queue.title;
+  $("#clear-btn").textContent = tr.queue.clear;
+  $("#activity-title").textContent = tr.activity.title;
+  $("#filter-all-btn").textContent = tr.activity.all;
+  $("#filter-chat-btn").textContent = tr.activity.chat;
+  $("#filter-gift-btn").textContent = tr.activity.gifts;
+
+  // Statusbar & audio banner
+  $("#stat-received-label").textContent = tr.stats.received;
+  $("#stat-spoken-label").textContent = tr.stats.spoken;
+  $("#stat-filtered-label").textContent = tr.stats.filtered;
+  $("#stat-dropped-label").textContent = tr.stats.dropped;
+  $("#audio-banner").textContent = tr.audioBanner;
+
+  // Force voice dropdown option labels to refresh for current language
+  const voiceSelect = $<HTMLSelectElement>("#voice");
+  voiceSelect.dataset.signature = "";
+}
+
+async function copyLanUrl(urlToCopy?: string): Promise<void> {
+  const tr = t();
+  const url =
+    urlToCopy ||
+    state?.config.lanUrl ||
+    `http://127.0.0.1:${state?.config.serverPort ?? 8787}`;
+
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(url);
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+
+  if (!ok) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = url;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch {
+      ok = false;
+    }
+  }
+
+  if (ok) {
+    lanUrlCopied = true;
+    const box = $("#lan-url-box");
+    const badge = $("#lan-copy-badge");
+    if (box) box.classList.add("is-copied");
+    if (badge) badge.textContent = tr.appSettings.copied;
+    toast(tr.appSettings.copiedToast(url));
+    if (copyFeedbackTimer) window.clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = window.setTimeout(() => {
+      lanUrlCopied = false;
+      if (box) box.classList.remove("is-copied");
+      if (badge) badge.textContent = t().appSettings.clickToCopy;
+    }, 2200);
+  }
+}
+
 function onEvent(event: ServerEvent): void {
+  const tr = t();
   switch (event.type) {
     case "state":
       applyState(event.state);
       break;
     case "utterance":
       if (state?.nativeAudio) {
-        // Handled natively by Android Foreground Service / AudioTrack
         currentSeq = event.seq;
         playing = { id: event.item.id, durationMs: event.durationMs };
         renderNow();
@@ -114,10 +272,10 @@ function onEvent(event: ServerEvent): void {
     case "modelProgress":
       downloadingModels[event.modelId] = { ...event };
       if (event.status === "complete") {
-        toast(`Model ${event.modelId} ready!`);
+        toast(tr.toasts.modelReady(event.modelId));
         delete downloadingModels[event.modelId];
       } else if (event.status === "error") {
-        toast(`Download failed: ${event.message || "Unknown error"}`, "error");
+        toast(tr.toasts.downloadFailed(event.message || "Unknown error"), "error");
         delete downloadingModels[event.modelId];
       }
       renderModels();
@@ -126,6 +284,7 @@ function onEvent(event: ServerEvent): void {
 }
 
 function applyState(next: AppStateDto): void {
+  const tr = t();
   const previous = state;
   state = next;
 
@@ -141,16 +300,16 @@ function applyState(next: AppStateDto): void {
   ) {
     lastStatus = next.connection.status;
     if (next.connection.status === "live") {
-      toast(`Connected to @${next.connection.username}`);
+      toast(tr.connect.connectedToast(next.connection.username));
     } else if (next.connection.status === "waiting") {
       toast(
         next.connection.error ??
-          `Waiting for @${next.connection.username} to go live…`,
+          tr.connect.waitingDefault(next.connection.username),
       );
     } else if (next.connection.status === "error") {
-      toast(next.connection.error ?? "Connection failed", "error");
+      toast(next.connection.error ?? tr.connect.connectionFailedToast, "error");
     } else if (next.connection.status === "offline") {
-      toast(next.connection.error ?? "The LIVE ended");
+      toast(next.connection.error ?? tr.connect.liveEndedToast);
     }
   }
   render();
@@ -205,24 +364,25 @@ function render(): void {
 
 function renderStatus(): void {
   if (!state) return;
+  const tr = t();
   const pill = $("#status-pill");
-  const labels: Record<ConnStatus, string> = {
-    idle: "Not connected",
-    connecting: "Connecting…",
-    waiting: "Waiting for live…",
-    live: "LIVE",
-    reconnecting: "Reconnecting…",
-    offline: "Stream offline",
-    error: "Connection error",
-  };
   const status = state.connection.status;
   pill.className = `status-pill status-${status}`;
-  pill.innerHTML = `<i></i><span>${labels[status]}</span>`;
-  $("#server-badge").classList.toggle("hidden", !state.serverMode);
+  pill.innerHTML = `<i></i><span>${esc(tr.status[status])}</span>`;
+  const lanActive = state.serverMode || state.config.lanEnabled !== false;
+  const badge = $("#server-badge");
+  badge.classList.toggle("hidden", !lanActive);
+  if (state.config.lanUrl) {
+    badge.textContent = `LAN · ${state.config.lanUrl.replace(/^https?:\/\//, "")}`;
+    badge.title = tr.lanTooltip(state.config.lanUrl);
+  } else {
+    badge.textContent = tr.lanServer;
+  }
 }
 
 function renderConnection(): void {
   if (!state) return;
+  const tr = t();
   const { connection } = state;
   const input = $<HTMLInputElement>("#username");
   const button = $<HTMLButtonElement>("#connect-btn");
@@ -240,7 +400,11 @@ function renderConnection(): void {
   input.disabled =
     busy || connection.status === "live" || connection.status === "waiting";
   button.disabled = busy;
-  button.textContent = busy ? "Cancel" : connected ? "Disconnect" : "Connect";
+  button.textContent = busy
+    ? tr.connect.btnCancel
+    : connected
+      ? tr.connect.btnDisconnect
+      : tr.connect.btnConnect;
   button.classList.toggle("btn-primary", !connected);
   button.classList.toggle("btn-danger", connected);
   button.classList.toggle("btn-busy", busy);
@@ -255,42 +419,42 @@ function renderConnection(): void {
         <div class="room-top">
           <span class="room-dot"></span>
           <span class="room-owner">${esc(owner)}</span>
-          <span class="room-viewers">${viewers} watching</span>
+          <span class="room-viewers">${esc(tr.connect.watching(viewers))}</span>
         </div>
-        <div class="room-title">${esc(room.title || "Untitled LIVE")}</div>
+        <div class="room-title">${esc(room.title || tr.connect.untitledLive)}</div>
       </div>`;
   } else if (connection.status === "waiting") {
     meta.innerHTML = `
       <div class="waiting-status">
         <span class="waiting-dot"></span>
         <span>${esc(
-          connection.error ??
-            `Waiting for @${connection.username} to go live…`,
-        )} <b>· checking every 5s</b></span>
+          connection.error ?? tr.connect.waitingDefault(connection.username),
+        )} <b>${esc(tr.connect.checkingEvery5s)}</b></span>
       </div>`;
   } else if (connection.status === "error" || connection.status === "reconnecting") {
     meta.innerHTML = `<p class="connect-error">${esc(
-      connection.error ?? "Connection lost",
+      connection.error ?? tr.connect.connectionLost,
     )}</p>`;
   } else if (connection.status === "offline") {
     meta.innerHTML = `<p class="connect-error">${esc(
-      connection.error ?? "The streamer is offline",
+      connection.error ?? tr.connect.streamerOffline,
     )}</p>`;
   } else if (connection.status === "connecting") {
-    meta.innerHTML = `<p class="hint">Looking up @${esc(
-      connection.username,
-    )} on TikTok…</p>`;
+    meta.innerHTML = `<p class="hint">${esc(
+      tr.connect.lookingUp(connection.username),
+    )}</p>`;
   } else if (connection.status === "live") {
-    meta.innerHTML = `<p class="hint">Listening to @${esc(
-      connection.username,
+    meta.innerHTML = `<p class="hint">${esc(
+      tr.connect.listeningTo(connection.username),
     )}</p>`;
   } else {
-    meta.innerHTML = `<p class="hint">No login needed. Enter the streamer’s handle to start reading chat.</p>`;
+    meta.innerHTML = `<p class="hint">${esc(tr.connect.idleHint)}</p>`;
   }
 }
 
 function renderVoice(): void {
   if (!state) return;
+  const tr = t();
   const language =
     settingsDirty
       ? ($<HTMLSelectElement>("#language").value as string)
@@ -311,10 +475,10 @@ function renderVoice(): void {
 
   $("#engine-line").textContent =
     engine.kind === "onnx"
-      ? `${engine.model} · ${engine.sampleRate / 1000} kHz · ${engine.threads} threads`
+      ? `${engine.model} · ${engine.sampleRate / 1000} kHz · ${tr.voice.threads(engine.threads)}`
       : engine.kind === "edge"
         ? `${engine.model} · ${engine.sampleRate / 1000} kHz`
-        : "Tone test engine — model not loaded";
+        : tr.voice.mockEngineLine;
 
   const note = $("#engine-note");
   if (state.engineNote && language !== LANGUAGE_UK) {
@@ -326,26 +490,24 @@ function renderVoice(): void {
 
   const langNote = $("#language-note");
   if (language === LANGUAGE_UK) {
-    langNote.textContent =
-      "Ukrainian is synthesized by Microsoft Edge online — an internet connection is required.";
+    langNote.textContent = tr.voice.ukNote;
     langNote.classList.remove("hidden");
   } else if (language === LANGUAGE_AUTO) {
-    langNote.textContent =
-      "English uses the local Kitten voice; Cyrillic messages are spoken by a Ukrainian Edge voice online.";
+    langNote.textContent = tr.voice.autoNote;
     langNote.classList.remove("hidden");
   } else {
     langNote.classList.add("hidden");
   }
 
   const select = $<HTMLSelectElement>("#voice");
+  const englishVoices = state.engine.voices.filter(
+    (v) => !v.startsWith("uk-UA-"),
+  );
   const voices =
     language === LANGUAGE_UK
       ? UKRAINIAN_VOICES.slice()
-      : (state.engine.voices.length
-          ? state.engine.voices
-          : FALLBACK_VOICES
-        ).slice();
-  const signature = `${language}|${voices.join("|")}`;
+      : (englishVoices.length ? englishVoices : FALLBACK_VOICES).slice();
+  const signature = `${uiLang}|${language}|${voices.join("|")}`;
   if (select.dataset.signature !== signature) {
     select.innerHTML = voices
       .map(
@@ -355,11 +517,14 @@ function renderVoice(): void {
       .join("");
     select.dataset.signature = signature;
   }
-  if (!voices.includes(select.value)) {
-    select.value = voices[0];
-  }
   if (!settingsDirty && document.activeElement !== select) {
-    select.value = state.settings.voice;
+    if (voices.includes(state.settings.voice)) {
+      select.value = state.settings.voice;
+    } else {
+      select.value = voices[0];
+    }
+  } else if (!voices.includes(select.value)) {
+    select.value = voices[0];
   }
 
   const speed = $<HTMLInputElement>("#speed");
@@ -389,6 +554,7 @@ function renderVoice(): void {
 
 function renderModels(): void {
   if (!state) return;
+  const tr = t();
   const list = $("#models-list");
   const section = $("#models-section");
   const summaryBadge = $("#models-summary-badge");
@@ -416,13 +582,13 @@ function renderModels(): void {
 
   summaryBadge.textContent = activeModel
     ? activeModel.name
-    : `${installedCount}/${models.length} installed`;
+    : tr.voice.installedCount(installedCount, models.length);
   summaryBadge.className = `badge ${activeModel ? "badge-mint" : isMock ? "badge-amber" : "badge-muted"}`;
 
   warningBanner.classList.toggle("hidden", !isMock);
   list.classList.toggle("hidden", !modelsExpanded);
   toggleBtn.classList.toggle("active", modelsExpanded);
-  toggleText.textContent = modelsExpanded ? "Hide" : "Manage";
+  toggleText.textContent = modelsExpanded ? tr.voice.hide : tr.voice.manage;
 
   if (!modelsExpanded) return;
 
@@ -435,12 +601,12 @@ function renderModels(): void {
 
       let statusBadge = "";
       if (m.active) {
-        statusBadge = `<span class="badge badge-mint">Active</span>`;
+        statusBadge = `<span class="badge badge-mint">${esc(tr.voice.badgeActive)}</span>`;
       } else if (m.installed) {
         const sizeStr = m.diskSizeBytes
           ? `${(m.diskSizeBytes / (1024 * 1024)).toFixed(0)} MB`
           : `${m.approxSizeMb} MB`;
-        statusBadge = `<span class="badge badge-muted">Installed · ${sizeStr}</span>`;
+        statusBadge = `<span class="badge badge-muted">${esc(tr.voice.badgeInstalled(sizeStr))}</span>`;
       } else {
         statusBadge = `<span class="badge badge-muted">${m.approxSizeMb} MB</span>`;
       }
@@ -450,31 +616,31 @@ function renderModels(): void {
         actionsHtml = `
           <div class="model-progress">
             <div class="model-progress-header">
-              <span class="model-progress-file">${esc(dl?.currentFile || "Downloading…")}</span>
+              <span class="model-progress-file">${esc(dl?.currentFile || tr.voice.downloadingFile)}</span>
               <span class="model-progress-percent">${(dl?.percent ?? 0).toFixed(0)}%</span>
             </div>
             <div class="progress-bar-track">
               <div class="progress-bar-fill" style="width: ${dl?.percent ?? 0}%"></div>
             </div>
-            <span class="model-progress-msg">${esc(dl?.message || "Downloading model files…")}</span>
+            <span class="model-progress-msg">${esc(dl?.message || tr.voice.downloadingMsg)}</span>
           </div>`;
       } else if (m.active) {
-        actionsHtml = `<span class="model-status-text">Active voice engine</span>`;
+        actionsHtml = `<span class="model-status-text">${esc(tr.voice.activeVoiceEngine)}</span>`;
       } else if (m.installed) {
         actionsHtml = `
           <div class="model-actions">
             <button class="btn btn-sm btn-primary model-activate-btn" data-id="${esc(m.id)}" ${isSwitching ? "disabled" : ""}>
-              ${isSwitching ? "Switching…" : "Use"}
+              ${esc(isSwitching ? tr.voice.btnSwitching : tr.voice.btnUse)}
             </button>
             <button class="btn btn-sm btn-ghost btn-danger-ghost model-delete-btn" data-id="${esc(m.id)}" ${isDeleting ? "disabled" : ""}>
-              ${isDeleting ? "…" : "Delete"}
+              ${esc(isDeleting ? "…" : tr.voice.btnDelete)}
             </button>
           </div>`;
       } else {
         actionsHtml = `
           <div class="model-actions">
             <button class="btn btn-sm btn-primary model-download-btn" data-id="${esc(m.id)}">
-              Download (${m.approxSizeMb} MB)
+              ${esc(tr.voice.btnDownload(m.approxSizeMb))}
             </button>
           </div>`;
       }
@@ -515,7 +681,7 @@ function renderModels(): void {
     btn.onclick = (e) => {
       e.stopPropagation();
       const id = btn.dataset.id;
-      if (id && confirm(`Delete model "${id}" from this device?`)) {
+      if (id && confirm(tr.voice.confirmDelete(id))) {
         void deleteModel(id);
       }
     };
@@ -523,18 +689,19 @@ function renderModels(): void {
 }
 
 async function downloadModel(modelId: string): Promise<void> {
+  const tr = t();
   downloadingModels[modelId] = {
     modelId,
     status: "downloading",
     percent: 0,
     downloadedBytes: 0,
     totalBytes: 0,
-    currentFile: "Connecting…",
-    message: "Starting download…",
+    currentFile: tr.voice.connectingDownload,
+    message: tr.voice.startingDownload,
   };
   renderModels();
   try {
-    toast(`Downloading ${modelId}…`);
+    toast(tr.toasts.downloading(modelId));
     await transport.call("download_model", { modelId });
   } catch (err) {
     delete downloadingModels[modelId];
@@ -544,12 +711,13 @@ async function downloadModel(modelId: string): Promise<void> {
 }
 
 async function switchModel(modelId: string): Promise<void> {
+  const tr = t();
   switchingModelId = modelId;
   renderModels();
   try {
     const updated = await transport.call<AppStateDto>("switch_model", { modelId });
     if (updated) applyState(updated);
-    toast(`Activated ${modelId}`);
+    toast(tr.toasts.activatedModel(modelId));
   } catch (err) {
     toast(`Failed to switch to ${modelId}: ${message(err)}`, "error");
   } finally {
@@ -559,12 +727,13 @@ async function switchModel(modelId: string): Promise<void> {
 }
 
 async function deleteModel(modelId: string): Promise<void> {
+  const tr = t();
   deletingModelId = modelId;
   renderModels();
   try {
     const updated = await transport.call<AppStateDto>("delete_model", { modelId });
     if (updated) applyState(updated);
-    toast(`Deleted ${modelId}`);
+    toast(tr.toasts.deletedModel(modelId));
   } catch (err) {
     toast(`Failed to delete ${modelId}: ${message(err)}`, "error");
   } finally {
@@ -587,35 +756,57 @@ function renderSettings(force: boolean): void {
   $<HTMLInputElement>("#read-gifts").checked = settings.readGifts;
   $<HTMLInputElement>("#transliterate").checked = settings.transliterate;
   if (force) {
-    $("#save-hint").textContent = "Saved";
+    $("#save-hint").textContent = t().saveState.saved;
   }
 }
 
 function renderAppSettings(force: boolean): void {
   if (!state) return;
   if (appConfigDirty && !force) return;
+  const tr = t();
   setValue("#queue-capacity", String(state.config.queueCapacity));
   setValue("#server-port", String(state.config.serverPort));
   const autoConnect = $<HTMLInputElement>("#auto-connect");
   if (document.activeElement !== autoConnect) {
     autoConnect.checked = state.config.autoConnect;
   }
-  $("#server-port-field").classList.toggle("hidden", !state.serverMode);
-  $("#app-settings-note").textContent = state.serverMode
-    ? "Auto-connect uses the last saved username. Server port changes apply after restarting server mode."
-    : "Auto-connect uses the last saved username. Queue capacity applies immediately.";
+  const lanEnabled = $<HTMLInputElement>("#lan-enabled");
+  const isLanEnabled = state.serverMode || state.config.lanEnabled !== false;
+  if (lanEnabled && document.activeElement !== lanEnabled) {
+    lanEnabled.checked = isLanEnabled;
+    lanEnabled.disabled = state.serverMode;
+  }
+  const lanUrl =
+    state.config.lanUrl || `http://127.0.0.1:${state.config.serverPort}`;
+  const lanBox = $("#lan-url-box");
+  const lanText = $("#lan-url-text");
+  const copyBadge = $("#lan-copy-badge");
+  if (lanBox && lanText) {
+    lanBox.classList.toggle("hidden", !isLanEnabled);
+    lanText.textContent = lanUrl;
+    if (copyBadge) {
+      copyBadge.textContent = lanUrlCopied
+        ? tr.appSettings.copied
+        : tr.appSettings.clickToCopy;
+    }
+  }
+  $("#server-port-field").classList.toggle("hidden", !isLanEnabled);
+  $("#app-settings-note").textContent = isLanEnabled
+    ? tr.appSettings.lanNote(lanUrl)
+    : tr.appSettings.defaultNote;
   if (force) {
-    $("#app-save-hint").textContent = "Saved";
+    $("#app-save-hint").textContent = tr.saveState.saved;
   }
 }
 
 function renderNow(): void {
   if (!state) return;
+  const tr = t();
   const active = state.queue.active;
   const eq = $("#eq");
   eq.classList.toggle("is-running", Boolean(active && !state.paused));
   eq.classList.toggle("is-idle", !active || state.paused);
-  $("#pause-btn").textContent = state.paused ? "Resume" : "Pause";
+  $("#pause-btn").textContent = state.paused ? tr.now.resume : tr.now.pause;
   $("#pause-btn").classList.toggle("is-active", state.paused);
   $<HTMLButtonElement>("#skip-btn").disabled = !active;
 
@@ -625,8 +816,8 @@ function renderNow(): void {
     body.innerHTML = `
       <div class="now-empty">
         <div class="now-empty-mark"></div>
-        <p>Queue is quiet.</p>
-        <span>Chat comments and finished gift streaks will appear here.</span>
+        <p>${esc(tr.now.emptyTitle)}</p>
+        <span>${esc(tr.now.emptySub)}</span>
       </div>`;
     return;
   }
@@ -640,7 +831,7 @@ function renderNow(): void {
     : "";
   body.innerHTML = `
     <div class="now-meta">
-      <span class="badge ${kindClass(active.kind)}">${kindLabel(active.kind)}</span>
+      <span class="badge ${kindClass(active.kind)}">${esc(kindLabel(active.kind))}</span>
       <span class="now-user">${esc(active.user)}</span>
       <span class="now-voice">${esc(displayVoice(active.voice))} · ${active.speed.toFixed(
         2,
@@ -652,13 +843,14 @@ function renderNow(): void {
 
 function renderQueue(): void {
   if (!state) return;
+  const tr = t();
   const queue = state.queue;
   $("#queue-count").textContent = `${queue.items.length}/${queue.capacity}`;
   $<HTMLButtonElement>("#clear-btn").disabled = queue.items.length === 0;
 
   const list = $("#queue-list");
   if (queue.items.length === 0) {
-    list.innerHTML = `<div class="empty">Nothing waiting. Yapper speaks one message at a time.</div>`;
+    list.innerHTML = `<div class="empty">${esc(tr.queue.empty)}</div>`;
     return;
   }
   list.innerHTML = queue.items
@@ -669,7 +861,7 @@ function renderQueue(): void {
         <div class="queue-main">
           <div class="queue-top">
             <span class="queue-user">${esc(item.user)}</span>
-            <span class="badge ${kindClass(item.kind)}">${kindLabel(item.kind)}</span>
+            <span class="badge ${kindClass(item.kind)}">${esc(kindLabel(item.kind))}</span>
           </div>
           <p class="queue-text">${esc(item.text)}</p>
         </div>
@@ -679,14 +871,13 @@ function renderQueue(): void {
 }
 
 function renderActivity(): void {
+  const tr = t();
   const list = $("#activity-list");
   const entries = feed.filter(matchesFilter);
   if (entries.length === 0) {
-    list.innerHTML = `<div class="empty">${
-      feed.length === 0
-        ? "Waiting for the LIVE chat to start moving."
-        : "No entries for this filter yet."
-    }</div>`;
+    list.innerHTML = `<div class="empty">${esc(
+      feed.length === 0 ? tr.activity.emptyWaiting : tr.activity.emptyFilter,
+    )}</div>`;
     return;
   }
   list.innerHTML = entries
@@ -696,13 +887,23 @@ function renderActivity(): void {
         entry.reason && (entry.status === "filtered" || entry.status === "dropped")
           ? `<div class="feed-reason">${esc(entry.reason)}</div>`
           : "";
+      const statusText =
+        entry.status === "queued"
+          ? tr.activity.statusQueued
+          : entry.status === "filtered"
+            ? tr.activity.statusFiltered
+            : entry.status === "dropped"
+              ? tr.activity.statusDropped
+              : entry.status === "seen"
+                ? tr.activity.statusSeen
+                : entry.status;
       return `
       <div class="feed-row feed-${entry.status}">
         <div class="feed-top">
-          <span class="badge ${kindClass(entry.kind)}">${kindLabel(entry.kind)}</span>
+          <span class="badge ${kindClass(entry.kind)}">${esc(kindLabel(entry.kind))}</span>
           <span class="feed-user">${esc(entry.user)}</span>
-          <span class="feed-status">${esc(entry.status)}</span>
-          <span class="feed-time">${timeAgo(entry.at)}</span>
+          <span class="feed-status">${esc(statusText)}</span>
+          <span class="feed-time">${esc(timeAgo(entry.at))}</span>
         </div>
         <p class="feed-text">${esc(entry.text)}</p>
         ${reason}
@@ -723,6 +924,23 @@ function renderStats(): void {
 }
 
 function bind(): void {
+  $("#ui-lang-en").addEventListener("click", () => setUiLanguage("en"));
+  $("#ui-lang-uk").addEventListener("click", () => setUiLanguage("uk"));
+  $("#ui-language").addEventListener("change", (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    setUiLanguage(val === "uk" ? "uk" : "en");
+  });
+
+  $("#lan-url-box").addEventListener("click", () => {
+    void copyLanUrl();
+  });
+
+  $("#server-badge").addEventListener("click", () => {
+    if (state?.config.lanUrl) {
+      void copyLanUrl(state.config.lanUrl);
+    }
+  });
+
   $("#connect-form").addEventListener("submit", (event) => {
     event.preventDefault();
     void toggleConnection();
@@ -781,8 +999,16 @@ function bind(): void {
     });
     element.addEventListener("change", () => {
       if (element.id === "language") {
-        markSettingsDirty();
+        settingsDirty = true;
+        settingsRevision += 1;
         renderVoice();
+        if (saveTimer) window.clearTimeout(saveTimer);
+        void saveSettings();
+      } else if (element.id === "voice") {
+        settingsDirty = true;
+        settingsRevision += 1;
+        if (saveTimer) window.clearTimeout(saveTimer);
+        void saveSettings();
       } else {
         if (element.id === "volume") {
           updateVolumeLabel();
@@ -793,10 +1019,19 @@ function bind(): void {
     });
   });
 
-  const appConfigSelector = "#queue-capacity, #server-port, #auto-connect";
+  const appConfigSelector = "#queue-capacity, #server-port, #auto-connect, #lan-enabled";
   document.querySelectorAll(appConfigSelector).forEach((element) => {
     element.addEventListener("input", markAppConfigDirty);
-    element.addEventListener("change", markAppConfigDirty);
+    element.addEventListener("change", () => {
+      if (element.id === "lan-enabled") {
+        appConfigDirty = true;
+        appConfigRevision += 1;
+        if (appConfigTimer) window.clearTimeout(appConfigTimer);
+        void saveAppConfig();
+      } else {
+        markAppConfigDirty();
+      }
+    });
   });
 
   document.addEventListener(
@@ -817,12 +1052,9 @@ async function toggleConnection(): Promise<void> {
     status === "waiting" ||
     status === "reconnecting" ||
     status === "offline" ||
-    status === "error"
+    status === "error" ||
+    status === "connecting"
   ) {
-    await command("disconnect");
-    return;
-  }
-  if (status === "connecting") {
     await command("disconnect");
     return;
   }
@@ -830,7 +1062,7 @@ async function toggleConnection(): Promise<void> {
   const input = $<HTMLInputElement>("#username");
   const username = input.value.trim().replace(/^@/, "");
   if (!username) {
-    toast("Enter the TikTok username to listen to", "error");
+    toast(t().connect.enterUsernameError, "error");
     input.focus();
     return;
   }
@@ -855,8 +1087,12 @@ async function speakTest(): Promise<void> {
     return;
   }
   try {
+    if (settingsDirty) {
+      if (saveTimer) window.clearTimeout(saveTimer);
+      await saveSettings();
+    }
     applyState(await transport.call<AppStateDto>("speak", { text }));
-    toast("Queued for speech");
+    toast(t().toasts.queuedSpeech);
   } catch (error) {
     toast(message(error), "error");
   }
@@ -877,7 +1113,7 @@ async function command(
 function markSettingsDirty(): void {
   settingsDirty = true;
   settingsRevision += 1;
-  $("#save-hint").textContent = "Saving…";
+  $("#save-hint").textContent = t().saveState.saving;
   if (saveTimer) window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => void saveSettings(), 650);
 }
@@ -895,7 +1131,7 @@ async function saveSettings(): Promise<void> {
     state = next;
     if (revision === settingsRevision) {
       settingsDirty = false;
-      $("#save-hint").textContent = "Saved";
+      $("#save-hint").textContent = t().saveState.saved;
     } else {
       window.setTimeout(() => void saveSettings(), 200);
     }
@@ -906,7 +1142,7 @@ async function saveSettings(): Promise<void> {
     renderStats();
   } catch (error) {
     toast(`Could not save settings: ${message(error)}`, "error");
-    $("#save-hint").textContent = "Not saved";
+    $("#save-hint").textContent = t().saveState.notSaved;
   } finally {
     saving = false;
   }
@@ -915,7 +1151,7 @@ async function saveSettings(): Promise<void> {
 function markAppConfigDirty(): void {
   appConfigDirty = true;
   appConfigRevision += 1;
-  $("#app-save-hint").textContent = "Saving…";
+  $("#app-save-hint").textContent = t().saveState.saving;
   if (appConfigTimer) window.clearTimeout(appConfigTimer);
   appConfigTimer = window.setTimeout(() => void saveAppConfig(), 650);
 }
@@ -933,15 +1169,16 @@ async function saveAppConfig(): Promise<void> {
     state = next;
     if (revision === appConfigRevision) {
       appConfigDirty = false;
-      $("#app-save-hint").textContent = "Saved";
+      $("#app-save-hint").textContent = t().saveState.saved;
     } else {
       window.setTimeout(() => void saveAppConfig(), 200);
     }
+    renderStatus();
     renderAppSettings(false);
     renderQueue();
   } catch (error) {
     toast(`Could not save app settings: ${message(error)}`, "error");
-    $("#app-save-hint").textContent = "Not saved";
+    $("#app-save-hint").textContent = t().saveState.notSaved;
   } finally {
     savingAppConfig = false;
   }
@@ -951,6 +1188,7 @@ function collectAppConfig(): AppConfig {
   const current = state?.config;
   const queueCapacity = Number($<HTMLInputElement>("#queue-capacity").value);
   const serverPort = Number($<HTMLInputElement>("#server-port").value);
+  const lanCheckbox = $<HTMLInputElement>("#lan-enabled");
   return {
     queueCapacity: clamp(
       Math.round(queueCapacity) || current?.queueCapacity || 15,
@@ -963,6 +1201,7 @@ function collectAppConfig(): AppConfig {
       1,
       65535,
     ),
+    lanEnabled: lanCheckbox ? lanCheckbox.checked : (current?.lanEnabled ?? true),
   };
 }
 
@@ -1046,32 +1285,36 @@ function setValue(selector: string, value: string): void {
 }
 
 function displayVoice(voice: string): string {
+  const tr = t();
+  if (voice === "uk-UA-PolinaNeural") return tr.voice.polina;
+  if (voice === "uk-UA-OstapNeural") return tr.voice.ostap;
   if (voice.startsWith("uk-UA-")) {
     return voice
-      .replace(/^uk-UA-(\w+)Neural$/, "Polina/Ostap ($1)")
-      .replace(/^uk-UA-/, "Ukrainian ");
+      .replace(/^uk-UA-(\w+)Neural$/, `$1 (${tr.voice.ukrainianPrefix})`)
+      .replace(/^uk-UA-/, `${tr.voice.ukrainianPrefix} `);
   }
   return voice
-    .replace(/^expr-voice-(\d)-([fm])$/i, "Voice $1$2")
+    .replace(/^expr-voice-(\d)-([fm])$/i, `${tr.voice.voicePrefix} $1$2`)
     .replace(/^kitten-/, "");
 }
 
 function kindLabel(kind: string): string {
+  const tr = t();
   switch (kind) {
     case "chat":
-      return "CHAT";
+      return tr.kinds.chat;
     case "gift":
-      return "GIFT";
+      return tr.kinds.gift;
     case "test":
-      return "TEST";
+      return tr.kinds.test;
     case "follow":
-      return "FOLLOW";
+      return tr.kinds.follow;
     case "share":
-      return "SHARE";
+      return tr.kinds.share;
     case "subscribe":
-      return "SUB";
+      return tr.kinds.subscribe;
     default:
-      return kind.toUpperCase() || "EVENT";
+      return kind.toUpperCase() || tr.kinds.event;
   }
 }
 
@@ -1093,18 +1336,19 @@ function kindClass(kind: string): string {
 }
 
 function timeAgo(at: number): string {
+  const tr = t();
   const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
-  if (seconds < 5) return "now";
-  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 5) return tr.time.now;
+  if (seconds < 60) return tr.time.s(seconds);
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
-  return `${Math.floor(minutes / 60)}h`;
+  if (minutes < 60) return tr.time.m(minutes);
+  return tr.time.h(Math.floor(minutes / 60));
 }
 
 function formatNumber(value: number): string {
-  return new Intl.NumberFormat(undefined, { notation: "compact" }).format(
-    value,
-  );
+  return new Intl.NumberFormat(uiLang === "uk" ? "uk-UA" : "en-US", {
+    notation: "compact",
+  }).format(value);
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -1141,11 +1385,15 @@ function shell(): string {
       <div class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
       <div>
         <div class="brand-name">Yapper</div>
-        <div class="brand-sub">TikTok LIVE → local voice</div>
+        <div id="brand-sub" class="brand-sub">TikTok LIVE → local voice</div>
       </div>
     </div>
     <div class="topbar-right">
-      <span id="server-badge" class="badge badge-muted hidden">LAN server</span>
+      <span id="server-badge" class="badge badge-muted badge-clickable hidden">LAN server</span>
+      <div class="lang-switch" role="group" aria-label="Interface language">
+        <button id="ui-lang-en" type="button" class="lang-switch-btn">EN</button>
+        <button id="ui-lang-uk" type="button" class="lang-switch-btn">UA</button>
+      </div>
       <span id="status-pill" class="status-pill status-idle"><i></i><span>Not connected</span></span>
     </div>
   </header>
@@ -1154,8 +1402,8 @@ function shell(): string {
     <aside class="col-left">
       <section class="card">
         <div class="card-head">
-          <h2>Connect</h2>
-          <span class="hint">anonymous · no login</span>
+          <h2 id="connect-title">Connect</h2>
+          <span id="connect-anon-hint" class="hint">anonymous · no login</span>
         </div>
         <form id="connect-form" class="connect-form">
           <div class="input-affix">
@@ -1171,29 +1419,29 @@ function shell(): string {
 
       <section class="card">
         <div class="card-head">
-          <h2>Voice</h2>
+          <h2 id="voice-title">Voice</h2>
           <span id="engine-badge" class="badge badge-muted">engine</span>
         </div>
         <p id="engine-line" class="hint engine-line"></p>
         <div class="voice-grid">
           <label class="field field-wide">
-            <span class="field-label">Spoken language</span>
+            <span id="spoken-language-label" class="field-label">Spoken language</span>
             <select id="language" class="select">
-              <option value="auto">Auto (English / Ukrainian)</option>
-              <option value="en">English — local</option>
-              <option value="uk">Ukrainian — online</option>
+              <option value="auto">Auto (UK + EN)</option>
+              <option value="uk">Ukrainian</option>
+              <option value="en">English</option>
             </select>
           </label>
           <label class="field">
-            <span class="field-label">Voice</span>
+            <span id="voice-select-label" class="field-label">Voice</span>
             <select id="voice" class="select"></select>
           </label>
           <label class="field">
-            <span class="field-label">Speed <b id="speed-value">1.00×</b></span>
+            <span class="field-label"><span id="speed-label-text">Speed</span> <b id="speed-value">1.00×</b></span>
             <input id="speed" class="range" type="range" min="0.5" max="2" step="0.05" value="1">
           </label>
           <label class="field field-wide">
-            <span class="field-label">Volume <b id="volume-value">100%</b></span>
+            <span class="field-label"><span id="volume-label-text">Volume</span> <b id="volume-value">100%</b></span>
             <input id="volume" class="range" type="range" min="0" max="1" step="0.01" value="1">
           </label>
         </div>
@@ -1202,7 +1450,7 @@ function shell(): string {
         <div id="models-section" class="models-section">
           <div class="models-header">
             <div class="models-header-left">
-              <span class="models-title">Local speech models</span>
+              <span id="models-title-text" class="models-title">Local speech models</span>
               <span id="models-summary-badge" class="badge badge-muted">models</span>
             </div>
             <button id="models-toggle-btn" class="btn btn-ghost btn-sm" type="button">
@@ -1213,52 +1461,52 @@ function shell(): string {
           <div id="models-warning-banner" class="models-warning-banner hidden">
             <span class="warning-icon">⚠</span>
             <div class="warning-text">
-              <strong>Mock voice active</strong>
-              <p>Download a KittenTTS model below to enable real neural voice synthesis on this device.</p>
+              <strong id="mock-warning-title">Mock voice active</strong>
+              <p id="mock-warning-body">Download a KittenTTS model below to enable real neural voice synthesis on this device.</p>
             </div>
           </div>
           <div id="models-list" class="models-list"></div>
         </div>
         <form id="test-form" class="test-form">
           <input id="test-text" class="input" placeholder="Test the voice…" maxlength="150">
-          <button class="btn" type="submit">Speak</button>
+          <button id="speak-btn" class="btn" type="submit">Speak</button>
         </form>
       </section>
 
       <details class="card filters" id="filters">
         <summary class="card-head filters-summary">
-          <h2>Filters &amp; gifts</h2>
+          <h2 id="filters-title">Filters &amp; gifts</h2>
           <span id="save-hint" class="hint">Saved</span>
         </summary>
         <div class="filters-body">
           <label class="field">
-            <span class="field-label">Chat template</span>
+            <span id="chat-template-label" class="field-label">Chat template</span>
             <input id="template" class="input" maxlength="300">
           </label>
-          <p class="hint">Placeholders: <code>{user}</code> <code>{text}</code></p>
+          <p class="hint"><span id="chat-placeholders-label">Placeholders:</span> <code>{user}</code> <code>{text}</code></p>
           <label class="field">
-            <span class="field-label">Gift template</span>
+            <span id="gift-template-label" class="field-label">Gift template</span>
             <input id="gift-template" class="input" maxlength="300">
           </label>
-          <p class="hint">Placeholders: <code>{user}</code> <code>{gift}</code> <code>{count}</code></p>
+          <p class="hint"><span id="gift-placeholders-label">Placeholders:</span> <code>{user}</code> <code>{gift}</code> <code>{count}</code></p>
           <div class="grid-2">
             <label class="field">
-              <span class="field-label">Max characters</span>
+              <span id="max-chars-label" class="field-label">Max characters</span>
               <input id="max-len" type="number" min="10" max="500" class="input">
             </label>
             <label class="field">
-              <span class="field-label">Cooldown (s)</span>
+              <span id="cooldown-label" class="field-label">Cooldown (s)</span>
               <input id="cooldown" type="number" min="0" max="60" class="input">
             </label>
           </div>
-          <label class="check"><input id="read-gifts" type="checkbox"> Read gifts aloud</label>
-          <label class="check"><input id="transliterate" type="checkbox"> Transliterate other scripts</label>
+          <label class="check"><input id="read-gifts" type="checkbox"> <span id="read-gifts-label">Read gifts aloud</span></label>
+          <label class="check"><input id="transliterate" type="checkbox"> <span id="transliterate-label">Transliterate other scripts</span></label>
           <label class="field">
-            <span class="field-label">Minimum gift diamonds</span>
+            <span id="min-gift-label" class="field-label">Minimum gift diamonds</span>
             <input id="min-gift" type="number" min="0" class="input">
           </label>
           <label class="field">
-            <span class="field-label">Blacklist words</span>
+            <span id="blacklist-label" class="field-label">Blacklist words</span>
             <textarea id="blacklist" class="input textarea" rows="2" placeholder="one per line"></textarea>
           </label>
         </div>
@@ -1266,21 +1514,36 @@ function shell(): string {
 
       <details class="card filters app-settings" id="app-settings">
         <summary class="card-head filters-summary">
-          <h2>App settings</h2>
+          <h2 id="app-settings-title">App settings</h2>
           <span id="app-save-hint" class="hint">Saved</span>
         </summary>
         <div class="filters-body">
+          <label class="field">
+            <span id="ui-language-label" class="field-label">Interface language</span>
+            <select id="ui-language" class="select">
+              <option value="en">English (EN)</option>
+              <option value="uk">Українська (UA)</option>
+            </select>
+          </label>
           <div class="grid-2">
             <label class="field">
-              <span class="field-label">Queue capacity</span>
+              <span id="queue-capacity-label" class="field-label">Queue capacity</span>
               <input id="queue-capacity" type="number" min="1" max="500" class="input">
             </label>
             <label class="field" id="server-port-field">
-              <span class="field-label">Server port</span>
+              <span id="server-port-label" class="field-label">Server port</span>
               <input id="server-port" type="number" min="1" max="65535" class="input">
             </label>
           </div>
-          <label class="check"><input id="auto-connect" type="checkbox"> Connect automatically on launch</label>
+          <label class="check"><input id="auto-connect" type="checkbox"> <span id="auto-connect-label">Connect automatically on launch</span></label>
+          <label class="check"><input id="lan-enabled" type="checkbox" checked> <span id="lan-enabled-label">Enable LAN Web Server</span></label>
+          <button id="lan-url-box" type="button" class="lan-url-box">
+            <span class="lan-url-head">
+              <span id="lan-url-label" class="field-label">LAN Web UI / OBS URL</span>
+              <span id="lan-copy-badge" class="lan-copy-badge">Click to copy</span>
+            </span>
+            <span id="lan-url-text" class="lan-url-link">http://127.0.0.1:8787</span>
+          </button>
           <p class="hint" id="app-settings-note">Auto-connect uses the last saved username. Queue capacity applies immediately.</p>
         </div>
       </details>
@@ -1291,7 +1554,7 @@ function shell(): string {
         <div class="card-head">
           <div class="now-heading">
             <span class="eq is-idle" id="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-            <h2>Now speaking</h2>
+            <h2 id="now-title">Now speaking</h2>
           </div>
           <div class="row-actions">
             <button id="pause-btn" class="btn btn-ghost" type="button">Pause</button>
@@ -1304,7 +1567,7 @@ function shell(): string {
       <div class="columns">
         <section class="card queue">
           <div class="card-head">
-            <h2>Queue <span id="queue-count" class="count">0/15</span></h2>
+            <h2><span id="queue-title-text">Queue</span> <span id="queue-count" class="count">0/15</span></h2>
             <button id="clear-btn" class="btn btn-ghost" type="button">Clear</button>
           </div>
           <div id="queue-list" class="list scroll"></div>
@@ -1312,11 +1575,11 @@ function shell(): string {
 
         <section class="card activity">
           <div class="card-head">
-            <h2>Live activity</h2>
+            <h2 id="activity-title">Live activity</h2>
             <div class="chips" id="feed-filters">
-              <button data-filter="all" class="chip is-active" type="button">All</button>
-              <button data-filter="chat" class="chip" type="button">Chat</button>
-              <button data-filter="gift" class="chip" type="button">Gifts</button>
+              <button id="filter-all-btn" data-filter="all" class="chip is-active" type="button">All</button>
+              <button id="filter-chat-btn" data-filter="chat" class="chip" type="button">Chat</button>
+              <button id="filter-gift-btn" data-filter="gift" class="chip" type="button">Gifts</button>
             </div>
           </div>
           <div id="activity-list" class="list scroll"></div>
@@ -1326,10 +1589,10 @@ function shell(): string {
   </main>
 
   <footer class="statusbar">
-    <span><b id="stat-received">0</b> received</span>
-    <span><b id="stat-spoken">0</b> spoken</span>
-    <span><b id="stat-filtered">0</b> filtered</span>
-    <span><b id="stat-dropped">0</b> dropped</span>
+    <span><b id="stat-received">0</b> <span id="stat-received-label">received</span></span>
+    <span><b id="stat-spoken">0</b> <span id="stat-spoken-label">spoken</span></span>
+    <span><b id="stat-filtered">0</b> <span id="stat-filtered-label">filtered</span></span>
+    <span><b id="stat-dropped">0</b> <span id="stat-dropped-label">dropped</span></span>
     <span id="data-dir" class="statusbar-dir"></span>
   </footer>
 </div>

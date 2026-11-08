@@ -1388,6 +1388,115 @@ button {
   color: var(--faint);
 }
 
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.lang-switch-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.lang-switch-btn:hover {
+  color: var(--text);
+}
+
+.lang-switch-btn.is-active {
+  background: rgba(61, 220, 151, 0.16);
+  color: var(--mint);
+}
+
+.badge-clickable {
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.badge-clickable:hover {
+  border-color: rgba(61, 220, 151, 0.55);
+  background: rgba(61, 220, 151, 0.14);
+}
+
+.badge-clickable:active {
+  transform: scale(0.98);
+}
+
+.lan-url-box {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(61, 220, 151, 0.25);
+  background: rgba(61, 220, 151, 0.06);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+}
+
+.lan-url-box:hover {
+  border-color: rgba(61, 220, 151, 0.52);
+  background: rgba(61, 220, 151, 0.11);
+}
+
+.lan-url-box:active {
+  transform: scale(0.99);
+}
+
+.lan-url-box.is-copied {
+  border-color: var(--mint);
+  background: rgba(61, 220, 151, 0.16);
+}
+
+.lan-url-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.lan-copy-badge {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--mint);
+  background: rgba(61, 220, 151, 0.14);
+  border: 1px solid rgba(61, 220, 151, 0.3);
+  padding: 2px 6px;
+  border-radius: 5px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.lan-url-box.is-copied .lan-copy-badge {
+  background: var(--mint);
+  color: #08120e;
+}
+
+.lan-url-link {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--mint);
+  text-decoration: none;
+  word-break: break-all;
+}
+
 @media (max-width: 1120px) {
   .layout {
     grid-template-columns: 1fr;

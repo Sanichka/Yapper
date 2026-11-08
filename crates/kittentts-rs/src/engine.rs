@@ -175,14 +175,22 @@ impl TtsEngine for KittenEngine {
     }
 
     fn synthesize(&self, request: &SynthRequest) -> Result<Vec<f32>> {
-        let text = request.text.trim();
+        let cleaned = crate::text::strip_emotes(&request.text);
+        let text = cleaned.trim();
         if text.is_empty() {
             return Err(TtsError::BadText("empty text".into()));
         }
 
-        let phonemes = self.phonemizer.phonemize(text)?;
+        let mut phonemes = self.phonemizer.phonemize(text)?;
         if phonemes.trim().is_empty() {
             return Err(TtsError::BadText(format!("`{text}` produced no phonemes")));
+        }
+        // Ensure trailing punctuation token so the final syllable is never clipped.
+        if !phonemes
+            .trim_end()
+            .ends_with(['.', '!', '?', ';', ':'])
+        {
+            phonemes.push_str(" .");
         }
         let tokens = self.tokenizer.encode_phonemes(&phonemes);
         let char_count = text.chars().count().min(MAX_LEN);
@@ -224,12 +232,25 @@ impl TtsEngine for KittenEngine {
             .unwrap_or(&outputs[0]);
         let (_shape, data) = output.try_extract_tensor::<f32>().map_err(ort_err)?;
 
-        // The reference implementation trims the trailing 5000 samples.
-        let keep = data.len().saturating_sub(5000);
-        if keep == 0 {
+        // Trim leading and trailing dead silence created by the padding token (`.`)
+        // while keeping a 35ms natural acoustic envelope so final syllables are never clipped
+        // and multi-language segments stitch together seamlessly.
+        let pad = (SAMPLE_RATE as usize) * 35 / 1000; // 840 samples = 35ms
+        let threshold = 0.004_f32;
+        let first_voiced = data
+            .iter()
+            .position(|&s| s.abs() > threshold)
+            .map(|idx| idx.saturating_sub(pad))
+            .unwrap_or(0);
+        let last_voiced = data
+            .iter()
+            .rposition(|&s| s.abs() > threshold)
+            .map(|idx| (idx + 1 + pad).min(data.len()))
+            .unwrap_or_else(|| data.len().saturating_sub(5000));
+        if last_voiced <= first_voiced {
             return Err(TtsError::EmptyAudio);
         }
-        Ok(data[..keep].to_vec())
+        Ok(data[first_voiced..last_voiced].to_vec())
     }
 }
 
@@ -395,16 +416,17 @@ impl TtsEngine for MockEngine {
     }
 
     fn synthesize(&self, request: &SynthRequest) -> Result<Vec<f32>> {
-        let text = request.text.trim();
+        let cleaned = crate::text::strip_emotes(&request.text);
+        let text = cleaned.trim();
         if text.is_empty() {
             return Err(TtsError::BadText("empty text".into()));
         }
         let sr = SAMPLE_RATE as f32;
         let base = pitch_for_voice(&request.voice) * request.speed.clamp(0.5, 2.0);
         let mut samples: Vec<f32> = Vec::new();
-        let limit = (3.0 * sr) as usize;
+        let limit = (30.0 * sr) as usize;
 
-        for (index, ch) in text.chars().take(MAX_LEN).enumerate() {
+        for (index, ch) in text.chars().take(500).enumerate() {
             if samples.len() >= limit {
                 break;
             }
@@ -504,5 +526,35 @@ mod tests {
         assert_eq!(roles.ids, "input_ids");
         assert_eq!(roles.style.as_deref(), Some("style"));
         assert_eq!(roles.speed.as_deref(), Some("speed"));
+    }
+
+    #[test]
+    fn real_onnx_synthesizes_short_segments_completely() {
+        let model_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("models")
+            .join("kitten-tts-mini-0.8");
+        if !model_dir.join("voices.npz").is_file() {
+            return;
+        }
+        let engine = KittenEngine::from_dir(&model_dir).unwrap();
+        for seg in ["Test multiple", "sentence", "multiple"] {
+            let t0 = std::time::Instant::now();
+            let samples = engine
+                .synthesize(&SynthRequest {
+                    text: seg.into(),
+                    voice: "Bella".into(),
+                    speed: 1.0,
+                })
+                .unwrap();
+            let ms = crate::wav::duration_ms(samples.len(), SAMPLE_RATE);
+            println!(
+                "[ONNX Segment Test] seg={seg:?} samples={} duration_ms={ms}ms elapsed={:?}",
+                samples.len(),
+                t0.elapsed()
+            );
+            assert!(ms >= 450, "Segment {seg:?} too short: {ms}ms");
+        }
     }
 }

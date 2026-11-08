@@ -13,11 +13,17 @@ fn default_volume() -> f32 {
     1.0
 }
 
+fn default_lan_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PersistedConfig {
     pub username: String,
     pub auto_connect: bool,
+    #[serde(default = "default_lan_enabled")]
+    pub lan_enabled: bool,
     pub settings: TtsSettings,
     /// Optional directory containing the KittenTTS ONNX model.
     pub model_dir: Option<String>,
@@ -32,6 +38,7 @@ impl Default for PersistedConfig {
         Self {
             username: String::new(),
             auto_connect: false,
+            lan_enabled: default_lan_enabled(),
             settings: TtsSettings::default(),
             model_dir: None,
             server_port: DEFAULT_PORT,
@@ -93,7 +100,7 @@ impl PersistedConfig {
     }
 }
 
-/// `%APPDATA%\Yapper`, `~/Library/Application Support/Yapper`, or
+/// `%LOCALAPPDATA%\Yapper` / `%APPDATA%\Yapper`, `~/Library/Application Support/Yapper`, or
 /// `~/.local/share/yapper`.
 pub fn default_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("YAPPER_DATA_DIR") {
@@ -102,11 +109,23 @@ pub fn default_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
+            let roaming = PathBuf::from(appdata).join("Yapper");
+            if roaming.join("config.json").is_file() {
+                return roaming;
+            }
+        }
+        if let Some(local) = dirs::data_local_dir() {
+            return local.join("Yapper");
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
             return PathBuf::from(appdata).join("Yapper");
         }
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some(local) = dirs::data_local_dir() {
+            return local.join("Yapper");
+        }
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home)
                 .join("Library")
@@ -116,6 +135,9 @@ pub fn default_data_dir() -> PathBuf {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
+        if let Some(local) = dirs::data_local_dir() {
+            return local.join("yapper");
+        }
         if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
             return PathBuf::from(data).join("yapper");
         }
@@ -129,6 +151,62 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from(".").join("yapper-data")
 }
 
+/// Returns `%LOCALAPPDATA%\Yapper\models` (or platform equivalent via `dirs::data_local_dir()`).
+pub fn local_models_dir() -> PathBuf {
+    if let Some(local) = dirs::data_local_dir() {
+        return local.join("Yapper").join("models");
+    }
+    default_data_dir().join("models")
+}
+
+/// Returns all candidate `models` root directories (bundled next to exe, `%LOCALAPPDATA%\Yapper\models`,
+/// config dir, working directory, and workspace).
+pub fn candidate_models_roots(config_path: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(parent) = config_path.parent() {
+        roots.push(parent.join("models"));
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        let local_models = local.join("Yapper").join("models");
+        if !roots.contains(&local_models) {
+            roots.push(local_models);
+        }
+    }
+    if let Some(roaming) = dirs::data_dir() {
+        let roaming_models = roaming.join("Yapper").join("models");
+        if !roots.contains(&roaming_models) {
+            roots.push(roaming_models);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("models"),
+                dir.join("resources").join("models"),
+                dir.join("..").join("Resources").join("models"),
+            ] {
+                if !roots.contains(&candidate) {
+                    roots.push(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_models = cwd.join("models");
+        if !roots.contains(&cwd_models) {
+            roots.push(cwd_models);
+        }
+    }
+    let workspace_models = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("models");
+    if !roots.contains(&workspace_models) {
+        roots.push(workspace_models);
+    }
+    roots
+}
+
 pub fn default_config_path() -> PathBuf {
     if let Some(path) = std::env::var_os("YAPPER_CONFIG") {
         return PathBuf::from(path);
@@ -136,43 +214,21 @@ pub fn default_config_path() -> PathBuf {
     default_data_dir().join("config.json")
 }
 
-pub fn default_ui_dir() -> Option<PathBuf> {
+/// Optional dev override directory for the web UI (`YAPPER_UI_DIR`).
+/// In release/normal builds, `server.rs` serves the embedded UI directly from memory.
+pub fn override_ui_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("YAPPER_UI_DIR") {
         let dir = PathBuf::from(dir);
-        if dir.is_dir() {
+        if dir.join("index.html").is_file() {
             return Some(dir);
         }
     }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("ui"));
-            candidates.push(dir.join("ui").join("dist"));
-            candidates.push(dir.join("..").join("ui").join("dist"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(
-            cwd.join("apps")
-                .join("tiktok-tts-app")
-                .join("ui")
-                .join("dist"),
-        );
-        candidates.push(cwd.join("ui").join("dist"));
-        candidates.push(cwd.join("ui"));
-    }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("ui")
-            .join("dist"),
-    );
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("index.html").is_file())
+    None
 }
 
-/// Finds the model directory: explicit override, env var, saved config, then
-/// the conventional `models/` folders.
+/// Finds the model directory: explicit override, env var, saved config, bundled
+/// resources next to `current_exe()`, `%LOCALAPPDATA%\Yapper\models`, then
+/// conventional `models/` folders.
 pub fn resolve_model_dir(config_path: &Path, configured: Option<&str>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(path) = std::env::var_os("YAPPER_MODEL_DIR") {
@@ -181,36 +237,30 @@ pub fn resolve_model_dir(config_path: &Path, configured: Option<&str>) -> Option
     if let Some(path) = configured.filter(|p| !p.trim().is_empty()) {
         candidates.push(PathBuf::from(path));
     }
-    if let Some(data) = config_path.parent() {
-        candidates.push(data.join("models").join(MODEL_DIR_NAME));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("models").join(MODEL_DIR_NAME));
-        candidates.push(cwd.join("models"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("models").join(MODEL_DIR_NAME));
+
+    let model_ids = [
+        MODEL_DIR_NAME,
+        "kitten-tts-micro-0.8",
+        "kitten-tts-nano-0.8",
+    ];
+    for root in candidate_models_roots(config_path) {
+        for id in model_ids {
+            candidates.push(root.join(id));
         }
+        candidates.push(root);
     }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("models")
-            .join(MODEL_DIR_NAME),
-    );
 
     for dir in &candidates {
         if dir.is_dir() && contains_onnx(dir) {
             return Some(dir.clone());
         }
     }
-    candidates.into_iter().find(|dir| dir.is_dir())
+    None
 }
 
-fn contains_onnx(dir: &Path) -> bool {
-    fs::read_dir(dir)
+pub fn contains_onnx(dir: &Path) -> bool {
+    let has_voices = dir.join("voices.npz").is_file();
+    let has_onnx = fs::read_dir(dir)
         .map(|entries| {
             entries.filter_map(|e| e.ok()).any(|e| {
                 e.path()
@@ -219,7 +269,8 @@ fn contains_onnx(dir: &Path) -> bool {
                     .unwrap_or(false)
             })
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    has_voices && has_onnx
 }
 
 #[cfg(test)]
@@ -238,6 +289,7 @@ mod tests {
         assert_eq!(loaded.username, "creator");
         assert_eq!(loaded.settings.voice, "Luna");
         assert_eq!(loaded.settings.language, "auto");
+        assert!(loaded.lan_enabled);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -264,6 +316,7 @@ mod tests {
         }"#;
         let config: PersistedConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(config.settings.language, "auto");
+        assert!(config.lan_enabled);
         assert!((config.settings.volume - 1.0).abs() < f32::EPSILON);
         assert!((config.volume - 1.0).abs() < f32::EPSILON);
     }

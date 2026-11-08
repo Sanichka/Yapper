@@ -81,6 +81,8 @@ export interface AppConfig {
   queueCapacity: number;
   autoConnect: boolean;
   serverPort: number;
+  lanEnabled?: boolean;
+  lanUrl?: string;
 }
 
 export interface Stats {

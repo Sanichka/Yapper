@@ -109,7 +109,19 @@ pub fn calc_dir_size(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-pub fn list_models(models_dir: &Path, active_model_dir: Option<&Path>) -> Vec<ModelDto> {
+pub fn find_installed_model_dir(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
+    for root in roots {
+        if is_model_installed(root, id) {
+            return Some(root.join(id));
+        }
+    }
+    None
+}
+
+pub fn list_models_in_roots(
+    roots: &[PathBuf],
+    active_model_dir: Option<&Path>,
+) -> Vec<ModelDto> {
     let active_dir_name = active_model_dir
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str());
@@ -117,13 +129,10 @@ pub fn list_models(models_dir: &Path, active_model_dir: Option<&Path>) -> Vec<Mo
     CATALOG
         .iter()
         .map(|cat| {
-            let installed = is_model_installed(models_dir, cat.id);
+            let installed_dir = find_installed_model_dir(roots, cat.id);
+            let installed = installed_dir.is_some();
             let active = installed && active_dir_name == Some(cat.id);
-            let disk_size_bytes = if installed {
-                Some(calc_dir_size(&models_dir.join(cat.id)))
-            } else {
-                None
-            };
+            let disk_size_bytes = installed_dir.as_deref().map(calc_dir_size);
             ModelDto {
                 id: cat.id.to_string(),
                 name: cat.name.to_string(),
@@ -135,6 +144,10 @@ pub fn list_models(models_dir: &Path, active_model_dir: Option<&Path>) -> Vec<Mo
             }
         })
         .collect()
+}
+
+pub fn list_models(models_dir: &Path, active_model_dir: Option<&Path>) -> Vec<ModelDto> {
+    list_models_in_roots(&[models_dir.to_path_buf()], active_model_dir)
 }
 
 pub async fn download_model<F>(

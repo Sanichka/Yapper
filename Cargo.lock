@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "kittentts-rs"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "any_ascii",
  "base64 0.22.1",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "tiklive-rs"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "flate2",
  "futures-util",
@@ -4341,11 +4341,12 @@ dependencies = [
 
 [[package]]
 name = "tiktok-tts-app"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "dirs",
  "futures-util",
  "jni",
  "kittentts-rs",
@@ -4361,6 +4362,7 @@ dependencies = [
  "tiklive-rs",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",

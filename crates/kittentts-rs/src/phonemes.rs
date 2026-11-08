@@ -1,14 +1,16 @@
-//! Phonemizer abstraction and a built-in English letter-to-sound fallback.
+//! Phonemizer abstraction and a built-in English + Ukrainian letter-to-sound engine.
 //!
 //! KittenTTS 0.8 was trained on eSpeak-NG IPA phonemes. Shipping eSpeak as a C
 //! dependency is awkward on Android, so the default [`EnglishG2p`] produces IPA
-//! from the same symbol set with a rule engine and a small exception lexicon.
-//! Any other engine (eSpeak-NG FFI, Piper, …) can be plugged in by implementing
-//! [`Phonemizer`].
+//! from the same symbol set with a rule engine and an exception lexicon, and
+//! also converts Ukrainian Cyrillic words into IPA phonemes so mixed UK/EN
+//! sentences can be synthesized in a single pass.
 
 use std::collections::HashMap;
 
 use crate::error::{Result, TtsError};
+use crate::language::has_cyrillic;
+use crate::text::strip_emotes;
 
 pub trait Phonemizer: Send + Sync {
     fn name(&self) -> &'static str;
@@ -32,11 +34,12 @@ impl EnglishG2p {
     }
 
     pub fn phonemize_words(&self, text: &str) -> Result<String> {
-        if text.trim().is_empty() {
+        let cleaned = strip_emotes(text);
+        if cleaned.trim().is_empty() {
             return Err(TtsError::BadText("empty text".into()));
         }
 
-        let mut out = String::with_capacity(text.len() * 2);
+        let mut out = String::with_capacity(cleaned.len() * 2);
         let mut word = String::new();
         let mut pending_space = false;
 
@@ -48,19 +51,21 @@ impl EnglishG2p {
                 out.push(' ');
             }
             *pending_space = false;
-            let lower = word.to_ascii_lowercase();
+            let lower: String = word.chars().flat_map(|c| c.to_lowercase()).collect();
             let lookup = lower.as_str();
             if let Some(ipa) = self.lexicon.get(lookup) {
                 out.push_str(ipa);
             } else if let Some(n) = parse_number(lookup) {
                 out.push_str(&number_to_ipa(n, &self.lexicon));
+            } else if has_cyrillic(lookup) {
+                out.push_str(&cyrillic_word_to_ipa(lookup));
             } else {
                 out.push_str(&word_to_ipa(lookup));
             }
             word.clear();
         };
 
-        for raw in text.chars() {
+        for raw in cleaned.chars() {
             if raw.is_alphanumeric() || raw == '\'' || raw == '’' {
                 word.push(if raw == '’' { '\'' } else { raw });
             } else if raw.is_whitespace() {
@@ -237,7 +242,58 @@ fn single(ch: char, next: Option<char>, prev: Option<char>) -> &'static str {
     }
 }
 
-fn word_to_ipa(word: &str) -> String {
+/// Converts a Ukrainian / Cyrillic word into IPA symbols understood by KittenTTS.
+pub fn cyrillic_word_to_ipa(word: &str) -> String {
+    let mut out = String::with_capacity(word.len() * 2);
+    for ch in word.chars() {
+        match ch {
+            'а' => out.push('ɑ'),
+            'б' => out.push('b'),
+            'в' => out.push('v'),
+            'г' => out.push('ɦ'),
+            'ґ' => out.push('ɡ'),
+            'д' => out.push('d'),
+            'е' => out.push('ɛ'),
+            'є' => out.push_str("jɛ"),
+            'ж' => out.push('ʒ'),
+            'з' => out.push('z'),
+            'и' => out.push('ɪ'),
+            'і' | 'ї' if ch == 'ї' => out.push_str("ji"),
+            'і' => out.push('i'),
+            'й' => out.push('j'),
+            'к' => out.push('k'),
+            'л' => out.push('l'),
+            'м' => out.push('m'),
+            'н' => out.push('n'),
+            'о' => out.push('ɔ'),
+            'п' => out.push('p'),
+            'р' => out.push('ɹ'),
+            'с' => out.push('s'),
+            'т' => out.push('t'),
+            'у' => out.push('u'),
+            'ф' => out.push('f'),
+            'х' => out.push('x'),
+            'ц' => out.push_str("ts"),
+            'ч' => out.push_str("tʃ"),
+            'ш' => out.push('ʃ'),
+            'щ' => out.push_str("ʃtʃ"),
+            'ь' => out.push('ʲ'),
+            'ю' => out.push_str("ju"),
+            'я' => out.push_str("jɑ"),
+            'ё' => out.push_str("jɔ"),
+            'ы' => out.push('ɪ'),
+            'э' => out.push('ɛ'),
+            '\'' | '’' | 'ъ' => {}
+            other if other.is_ascii_alphabetic() => {
+                out.push_str(single(other.to_ascii_lowercase(), None, None));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn word_to_ipa(word: &str) -> String {
     let mut w: Vec<char> = word
         .to_lowercase()
         .chars()
@@ -250,13 +306,48 @@ fn word_to_ipa(word: &str) -> String {
     // Drop possessive / contraction apostrophes: "it's" -> "its", "don't" -> "dont".
     w.retain(|c| *c != '\'');
 
+    let mut suffix_ipa = String::new();
     let mut magic_e = false;
-    if w.len() > 2 && w.last() == Some(&'e') {
-        let tail: String = w[w.len().saturating_sub(3)..].iter().collect();
-        if !matches!(
-            tail.as_str(),
-            "ee" | "ie" | "ue" | "oe" | "le" | "re" | "ve"
-        ) {
+    let w_str: String = w.iter().collect();
+
+    if w.len() > 4
+        && (w_str.ends_with("ence") || w_str.ends_with("ance"))
+        && w[..w.len() - 4].iter().any(|&c| is_vowel(c))
+    {
+        w.truncate(w.len() - 4);
+        suffix_ipa.push_str("əns");
+    } else if w.len() > 3 && w_str.ends_with("nce") {
+        w.truncate(w.len() - 3);
+        suffix_ipa.push_str("ns");
+    } else if w.len() > 3 && w_str.ends_with("dge") {
+        w.truncate(w.len() - 3);
+        suffix_ipa.push_str("dʒ");
+    } else if w.len() > 2 && w_str.ends_with("le") {
+        let before = w[w.len() - 3];
+        if !is_vowel(before) && before != 'y' {
+            // Consonant + le -> syllabic əl (e.g. multiple -> mʌltɪpəl, simple -> sɪmpəl)
+            w.truncate(w.len() - 2);
+            suffix_ipa.push_str("əl");
+        } else {
+            magic_e = true;
+            w.pop();
+        }
+    } else if w.len() > 2 && w_str.ends_with("ce") {
+        let vowel_count = w[..w.len() - 2].iter().filter(|&&c| is_vowel(c)).count();
+        magic_e = vowel_count <= 1;
+        w.truncate(w.len() - 2);
+        suffix_ipa.push('s');
+    } else if w.len() > 2 && w_str.ends_with("ge") {
+        let vowel_count = w[..w.len() - 2].iter().filter(|&&c| is_vowel(c)).count();
+        magic_e = vowel_count <= 1;
+        w.truncate(w.len() - 2);
+        suffix_ipa.push_str("dʒ");
+    } else if w.len() > 2 && w_str.ends_with("ve") {
+        w.truncate(w.len() - 2);
+        suffix_ipa.push('v');
+    } else if w.len() > 2 && w.last() == Some(&'e') {
+        let tail2: String = w[w.len().saturating_sub(2)..].iter().collect();
+        if !matches!(tail2.as_str(), "ee" | "ie" | "ue" | "oe" | "re") {
             magic_e = true;
             w.pop();
         }
@@ -451,6 +542,7 @@ fn word_to_ipa(word: &str) -> String {
         out.push_str(single(w[i], next, prev));
         i += 1;
     }
+    out.push_str(&suffix_ipa);
     out
 }
 
@@ -528,6 +620,22 @@ fn lexicon() -> HashMap<&'static str, &'static str> {
         ("who", "huː"),
         ("when", "wɛn"),
         ("where", "wɛɹ"),
+        ("test", "tɛst"),
+        ("multiple", "ˈmʌltɪpəl"),
+        ("sentence", "ˈsɛntəns"),
+        ("sentences", "ˈsɛntənsɪz"),
+        ("everyone", "ˈɛvɹiwʌn"),
+        ("stream", "stɹiːm"),
+        ("streamer", "ˈstɹiːmɚ"),
+        ("looks", "lʊks"),
+        ("absolutely", "ˌæbsəˈluːtli"),
+        ("amazing", "əˈmeɪzɪŋ"),
+        ("language", "ˈlæŋɡwɪdʒ"),
+        ("languages", "ˈlæŋɡwɪdʒɪz"),
+        ("simultaneously", "ˌsaɪməlˈteɪniəsli"),
+        ("end", "ɛnd"),
+        ("says", "sɛz"),
+        ("sent", "sɛnt"),
         ("one", "wʌn"),
         ("two", "tuː"),
         ("three", "θɹiː"),
@@ -577,6 +685,30 @@ mod tests {
     }
 
     #[test]
+    fn multiple_and_sentence_preserve_full_endings() {
+        let g2p = EnglishG2p::new();
+        let ipa = g2p
+            .phonemize("Test multiple мови в одному sentence [laugh]")
+            .unwrap();
+        assert!(
+            ipa.contains("ˈmʌltɪpəl"),
+            "expected ˈmʌltɪpəl in `{ipa}`"
+        );
+        assert!(
+            ipa.contains("ˈsɛntəns"),
+            "expected ˈsɛntəns in `{ipa}`"
+        );
+        assert!(!ipa.contains("laugh"), "emote should be stripped: `{ipa}`");
+
+        // Also verify rule-based word_to_ipa directly for -le and -ce words
+        assert_eq!(word_to_ipa("multiple"), "mʌltɪpəl");
+        assert_eq!(word_to_ipa("sentence"), "sɛntəns");
+        assert_eq!(word_to_ipa("simple"), "sɪmpəl");
+        assert_eq!(word_to_ipa("silence"), "sɪləns");
+        assert_eq!(word_to_ipa("chance"), "tʃæns");
+    }
+
+    #[test]
     fn numbers_are_spoken() {
         let g2p = EnglishG2p::new();
         let ipa = g2p.phonemize("42").unwrap();
@@ -587,5 +719,6 @@ mod tests {
     fn rejects_empty_text() {
         let g2p = EnglishG2p::new();
         assert!(g2p.phonemize("   ").is_err());
+        assert!(g2p.phonemize("[laugh] [smile]").is_err());
     }
 }

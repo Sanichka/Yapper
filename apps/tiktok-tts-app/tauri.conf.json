@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Yapper",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "identifier": "com.sanichka.yapper",
   "build": {
     "beforeDevCommand": "npm --prefix ui run dev",
@@ -38,6 +38,9 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
+    "resources": {
+      "../../models/kitten-tts-mini-0.8/*": "models/kitten-tts-mini-0.8/"
+    },
     "category": "Utility",
     "shortDescription": "Read TikTok LIVE chat aloud with a local neural voice",
     "longDescription": "Yapper connects to a TikTok LIVE stream without a TikTok login, filters chat and gifts, and speaks them with the on-device KittenTTS neural voice. It can run as a desktop app or as a LAN server for your phone."

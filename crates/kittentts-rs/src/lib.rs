@@ -37,7 +37,8 @@ pub use error::{Result, TtsError};
 pub use phonemes::{EnglishG2p, Phonemizer};
 pub use queue::{BoundedQueue, Priority, PushOutcome, QueueItem, QueueSnapshot};
 pub use text::{
-    render_template, sanitize, FilterReason, Prepared, TextPipeline, TtsSettings, VOICES,
+    clean_text, render_template, sanitize, strip_emotes, FilterReason, Prepared, TextPipeline,
+    TtsSettings, VOICES,
 };
 pub use tokenizer::Tokenizer;
 pub use voices::VoiceBank;

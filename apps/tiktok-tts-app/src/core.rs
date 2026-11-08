@@ -71,14 +71,17 @@ pub struct AppConfigDto {
     pub queue_capacity: usize,
     pub auto_connect: bool,
     pub server_port: u16,
+    pub lan_enabled: bool,
+    pub lan_url: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfigUpdate {
     pub queue_capacity: Option<usize>,
     pub auto_connect: Option<bool>,
     pub server_port: Option<u16>,
+    pub lan_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -157,6 +160,8 @@ pub struct Core {
     engine_note: RwLock<Option<String>>,
     active_downloads: Mutex<std::collections::HashSet<String>>,
     server_mode: bool,
+    lan_host_active: AtomicBool,
+    lan_cancel: Mutex<Option<Arc<Notify>>>,
     native_audio: bool,
     audio_sink: Option<Arc<dyn crate::audio_sink::AudioSink>>,
     playback_cancel: Arc<AtomicBool>,
@@ -172,12 +177,40 @@ impl Core {
         let persisted = PersistedConfig::load(&config_path);
         let queue_capacity = persisted.queue_capacity.clamp(1, 500);
         let configured_model = persisted.model_dir.clone();
+        let has_explicit_override = model_override.is_some();
         let model_dir = model_override
             .or_else(|| config::resolve_model_dir(&config_path, configured_model.as_deref()));
-        let (engine, note) = create_engine(model_dir.as_deref());
-        if let Some(note) = &note {
-            tracing::warn!("{note}");
-        }
+
+        let real_edge: Arc<dyn TtsEngine> = Arc::new(crate::edge::EdgeEngine::default());
+        let (engine, edge_engine, note) = if has_explicit_override {
+            let (eng, n) = create_engine(model_dir.as_deref());
+            let edge = if eng.is_mock() {
+                eng.clone()
+            } else {
+                real_edge.clone()
+            };
+            (eng, edge, n)
+        } else if let Some(ref dir) = model_dir {
+            match kittentts_rs::KittenEngine::from_dir(dir) {
+                Ok(onnx) => (
+                    Arc::new(onnx) as Arc<dyn TtsEngine>,
+                    real_edge.clone(),
+                    None,
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        "Could not load local ONNX model at {}: {error}; using online Edge neural voice",
+                        dir.display()
+                    );
+                    (real_edge.clone(), real_edge, None)
+                }
+            }
+        } else {
+            // Fresh install with no local ONNX weights yet: default to working Edge neural TTS
+            // instead of a broken/mock `tone` voice.
+            (real_edge.clone(), real_edge, None)
+        };
+
         let (event_tx, _) = broadcast::channel(512);
         let (ack_tx, ack_rx) = watch::channel(0u64);
 
@@ -193,7 +226,7 @@ impl Core {
             config_path,
             config: Mutex::new(persisted),
             engine: RwLock::new(engine),
-            edge_engine: Arc::new(crate::edge::EdgeEngine::default()),
+            edge_engine,
             event_tx,
             queue: Mutex::new(BoundedQueue::new(queue_capacity)),
             pipeline: TextPipeline::new(),
@@ -215,6 +248,8 @@ impl Core {
             engine_note: RwLock::new(note),
             active_downloads: Mutex::new(std::collections::HashSet::new()),
             server_mode,
+            lan_host_active: AtomicBool::new(false),
+            lan_cancel: Mutex::new(None),
             native_audio: is_android,
             audio_sink,
             playback_cancel,
@@ -331,11 +366,15 @@ impl Core {
                 queue_capacity: c.queue_capacity,
                 auto_connect: c.auto_connect,
                 server_port: c.server_port,
+                lan_enabled: c.lan_enabled,
+                lan_url: crate::server::lan_url(c.server_port),
             })
-            .unwrap_or(AppConfigDto {
+            .unwrap_or_else(|_| AppConfigDto {
                 queue_capacity: kittentts_rs::MAX_QUEUE_SIZE,
                 auto_connect: false,
                 server_port: config::DEFAULT_PORT,
+                lan_enabled: true,
+                lan_url: crate::server::lan_url(config::DEFAULT_PORT),
             })
     }
 
@@ -350,11 +389,36 @@ impl Core {
         self.config.lock().map(|c| c.auto_connect).unwrap_or(false)
     }
 
+    pub fn lan_enabled(&self) -> bool {
+        self.config.lock().map(|c| c.lan_enabled).unwrap_or(true)
+    }
+
     pub fn server_port(&self) -> u16 {
         self.config
             .lock()
             .map(|c| c.server_port)
             .unwrap_or(config::DEFAULT_PORT)
+    }
+
+    pub fn enable_background_lan_server(self: &Arc<Self>) {
+        self.lan_host_active.store(true, Ordering::SeqCst);
+        self.sync_lan_server();
+    }
+
+    pub fn sync_lan_server(self: &Arc<Self>) {
+        if !self.lan_host_active.load(Ordering::SeqCst) || self.server_mode {
+            return;
+        }
+        if let Some(cancel) = self.lan_cancel.lock().ok().and_then(|mut c| c.take()) {
+            cancel.notify_waiters();
+        }
+        if self.lan_enabled() && tokio::runtime::Handle::try_current().is_ok() {
+            let cancel = Arc::new(Notify::new());
+            if let Ok(mut slot) = self.lan_cancel.lock() {
+                *slot = Some(cancel.clone());
+            }
+            crate::server::spawn_background_server(self.clone(), self.server_port(), cancel);
+        }
     }
 
     pub fn update_settings(&self, settings: TtsSettings) -> Result<(), String> {
@@ -400,7 +464,7 @@ impl Core {
         Ok(())
     }
 
-    pub fn update_app_config(&self, update: AppConfigUpdate) -> Result<(), String> {
+    pub fn update_app_config(self: &Arc<Self>, update: AppConfigUpdate) -> Result<(), String> {
         if let Some(capacity) = update.queue_capacity {
             if !(1..=500).contains(&capacity) {
                 return Err("Queue capacity must be between 1 and 500".into());
@@ -410,6 +474,7 @@ impl Core {
             return Err("Server port must be between 1 and 65535".into());
         }
 
+        let mut lan_changed = false;
         {
             let mut config = self
                 .config
@@ -422,7 +487,16 @@ impl Core {
                 config.auto_connect = auto_connect;
             }
             if let Some(port) = update.server_port {
-                config.server_port = port;
+                if config.server_port != port {
+                    config.server_port = port;
+                    lan_changed = true;
+                }
+            }
+            if let Some(lan_enabled) = update.lan_enabled {
+                if config.lan_enabled != lan_enabled {
+                    config.lan_enabled = lan_enabled;
+                    lan_changed = true;
+                }
             }
         }
 
@@ -430,6 +504,9 @@ impl Core {
             if let Ok(mut queue) = self.queue.lock() {
                 queue.set_capacity(capacity);
             }
+        }
+        if lan_changed {
+            self.sync_lan_server();
         }
         self.save_config();
         self.emit_state();
@@ -1154,19 +1231,24 @@ impl Core {
     }
 
     pub fn speak(self: &Arc<Self>, text: &str) -> Result<(), String> {
-        let text = text.trim();
-        if text.is_empty() {
+        let raw = text.trim();
+        if raw.is_empty() {
             return Err("Nothing to speak".into());
         }
         let settings = self.settings();
-        let language = language::resolve_language(&settings.language, text);
+        let (cleaned, _) = kittentts_rs::clean_text(raw, settings.max_len);
+        if cleaned.is_empty() {
+            self.log("info", format!("skipped emote-only test message: {raw}"));
+            return Ok(());
+        }
+        let language = language::resolve_language(&settings.language, &cleaned);
         self.push_item(
             "test",
             Priority::High,
             "Test".into(),
             "test".into(),
-            text.to_string(),
-            text.to_string(),
+            cleaned,
+            raw.to_string(),
             &settings,
             language,
         );
@@ -1174,52 +1256,67 @@ impl Core {
     }
 
     async fn synthesize_item(&self, item: &QueueItem) -> Result<Vec<f32>, TtsError> {
-        let is_auto = item.language == language::AUTO
-            || (item.language != language::UKRAINIAN && language::is_mixed(&item.text));
+        let cleaned = kittentts_rs::strip_emotes(&item.text);
+        if cleaned.is_empty() {
+            return Err(TtsError::BadText("empty text".into()));
+        }
 
-        if is_auto {
-            let segments = language::split_by_language(&item.text);
+        let is_auto_mixed = (item.language == language::AUTO
+            || (item.language != language::UKRAINIAN && language::is_mixed(&cleaned)))
+            && language::is_mixed(&cleaned);
+
+        if is_auto_mixed {
+            let segments = language::split_by_language(&cleaned);
             if segments.is_empty() {
                 return Err(TtsError::BadText("empty text".into()));
             }
 
+            let local_engine = self
+                .engine
+                .read()
+                .map(|e| e.clone())
+                .unwrap_or_else(|_| self.edge_engine.clone());
+            let edge_engine = self.edge_engine.clone();
+            let item_voice = item.voice.clone();
+            let speed = item.speed;
+
+            let tasks: Vec<_> = segments
+                .into_iter()
+                .filter_map(|seg| {
+                    let seg_text = seg.text.trim().to_string();
+                    if seg_text.is_empty() {
+                        return None;
+                    }
+                    let (engine, voice) = if seg.language == language::UKRAINIAN {
+                        (
+                            edge_engine.clone(),
+                            language::voice_for_language(language::UKRAINIAN, &item_voice),
+                        )
+                    } else {
+                        (
+                            local_engine.clone(),
+                            language::voice_for_language(language::ENGLISH, &item_voice),
+                        )
+                    };
+                    let req = SynthRequest {
+                        text: seg_text,
+                        voice,
+                        speed,
+                    };
+                    Some(tokio::task::spawn_blocking(move || engine.synthesize(&req)))
+                })
+                .collect();
+
+            let results = futures_util::future::join_all(tasks).await;
             let mut all_samples: Vec<f32> = Vec::new();
             let mut last_error: Option<TtsError> = None;
-            let pause_samples = (kittentts_rs::SAMPLE_RATE as f32 * 0.080) as usize;
+            let pause_samples = (kittentts_rs::SAMPLE_RATE as f32 * 0.050) as usize;
 
-            for seg in segments {
-                let seg_text = seg.text.trim().to_string();
-                if seg_text.is_empty() {
-                    continue;
-                }
-                let (engine, voice) = if seg.language == language::UKRAINIAN {
-                    (
-                        self.edge_engine.clone(),
-                        language::voice_for_language(language::UKRAINIAN, &item.voice),
-                    )
-                } else {
-                    let local = self
-                        .engine
-                        .read()
-                        .map(|e| e.clone())
-                        .unwrap_or_else(|_| Arc::new(kittentts_rs::MockEngine::new()));
-                    (
-                        local,
-                        language::voice_for_language(language::ENGLISH, &item.voice),
-                    )
-                };
-
-                let req = SynthRequest {
-                    text: seg_text,
-                    voice,
-                    speed: item.speed,
-                };
-
-                let res = tokio::task::spawn_blocking(move || engine.synthesize(&req)).await;
+            for res in results {
                 match res {
                     Ok(Ok(samples)) if !samples.is_empty() => {
                         if !all_samples.is_empty() {
-                            all_samples.extend(std::iter::repeat(0.0f32).take(pause_samples));
+                            all_samples.extend(std::iter::repeat_n(0.0f32, pause_samples));
                         }
                         all_samples.extend(samples);
                     }
@@ -1241,26 +1338,41 @@ impl Core {
                 }
                 return Err(TtsError::EmptyAudio);
             }
-            Ok(all_samples)
-        } else {
-            let engine = if item.language == language::UKRAINIAN {
-                self.edge_engine.clone()
-            } else {
-                self.engine
-                    .read()
-                    .map(|engine| engine.clone())
-                    .unwrap_or_else(|_| Arc::new(kittentts_rs::MockEngine::new()))
-            };
-            let request = SynthRequest {
-                text: item.text.clone(),
-                voice: item.voice.clone(),
+            return Ok(all_samples);
+        }
+
+        if item.language == language::UKRAINIAN
+            || (item.language == language::AUTO && language::has_cyrillic(&cleaned))
+        {
+            let synth_text = language::normalize_mixed_for_uk(&cleaned);
+            let voice = language::voice_for_language(language::UKRAINIAN, &item.voice);
+            let edge = self.edge_engine.clone();
+            let req = SynthRequest {
+                text: synth_text,
+                voice,
                 speed: item.speed,
             };
-            let res = tokio::task::spawn_blocking(move || engine.synthesize(&request)).await;
-            match res {
+            let res = tokio::task::spawn_blocking(move || edge.synthesize(&req)).await;
+            return match res {
                 Ok(inner) => inner,
                 Err(join_err) => Err(TtsError::Service(join_err.to_string())),
-            }
+            };
+        }
+
+        let engine = self
+            .engine
+            .read()
+            .map(|engine| engine.clone())
+            .unwrap_or_else(|_| self.edge_engine.clone());
+        let request = SynthRequest {
+            text: cleaned,
+            voice: language::voice_for_language(language::ENGLISH, &item.voice),
+            speed: item.speed,
+        };
+        let res = tokio::task::spawn_blocking(move || engine.synthesize(&request)).await;
+        match res {
+            Ok(inner) => inner,
+            Err(join_err) => Err(TtsError::Service(join_err.to_string())),
         }
     }
 
@@ -1357,7 +1469,7 @@ impl Core {
         self.config_path
             .parent()
             .map(|p| p.join("models"))
-            .unwrap_or_else(|| PathBuf::from("models"))
+            .unwrap_or_else(config::local_models_dir)
     }
 
     pub fn active_model_dir(&self) -> Option<PathBuf> {
@@ -1366,7 +1478,8 @@ impl Core {
     }
 
     pub fn get_models(&self) -> Vec<crate::models::ModelDto> {
-        crate::models::list_models(&self.models_dir(), self.active_model_dir().as_deref())
+        let roots = config::candidate_models_roots(&self.config_path);
+        crate::models::list_models_in_roots(&roots, self.active_model_dir().as_deref())
     }
 
     pub async fn download_model(self: &Arc<Self>, model_id: String) -> Result<(), String> {
@@ -1429,12 +1542,31 @@ impl Core {
         }
     }
 
-    pub fn switch_model(&self, model_id: &str) -> Result<(), String> {
-        let models_dir = self.models_dir();
-        let target_dir = models_dir.join(model_id);
-        if !target_dir.is_dir() {
-            return Err(format!("Model directory does not exist: {}", target_dir.display()));
-        }
+    pub fn switch_model(self: &Arc<Self>, model_id: &str) -> Result<(), String> {
+        let roots = config::candidate_models_roots(&self.config_path);
+        let found_dir = roots
+            .iter()
+            .map(|r| r.join(model_id))
+            .find(|d| config::contains_onnx(d));
+
+        let Some(target_dir) = found_dir else {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let core = self.clone();
+                let mid = model_id.to_string();
+                self.log(
+                    "info",
+                    format!("Model {model_id} not found locally; auto-downloading in background..."),
+                );
+                handle.spawn(async move {
+                    let _ = core.download_model(mid).await;
+                });
+                return Ok(());
+            }
+            return Err(format!(
+                "Model directory does not exist in {}",
+                self.models_dir().display()
+            ));
+        };
 
         let new_engine = kittentts_rs::KittenEngine::from_dir(&target_dir)
             .map_err(|e| format!("Failed to load model from {}: {e}", target_dir.display()))?;
@@ -1467,12 +1599,13 @@ impl Core {
             .unwrap_or(false);
 
         if is_active {
-            let (fallback, note) = kittentts_rs::create_engine(None);
             if let Ok(mut engine) = self.engine.write() {
-                *engine = fallback;
+                *engine = self.edge_engine.clone();
             }
             if let Ok(mut engine_note) = self.engine_note.write() {
-                *engine_note = note;
+                *engine_note = Some(
+                    "Using Edge neural TTS (no local KittenTTS model installed)".to_string(),
+                );
             }
             if let Ok(mut config) = self.config.lock() {
                 config.model_dir = None;
@@ -1510,6 +1643,8 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kittentts_rs::Phonemizer;
+    use std::time::Instant;
 
     fn temp_config(name: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("yapper-core-{name}-{}", std::process::id()));
@@ -1520,12 +1655,13 @@ mod tests {
     #[test]
     fn updates_app_config_and_queue_capacity() {
         let (path, dir) = temp_config("update");
-        let core = Core::new(path.clone(), Some(dir.join("missing-model")), false).unwrap();
+        let core = Core::new(path.clone(), Some(dir.join("missing-model")), true).unwrap();
 
         core.update_app_config(AppConfigUpdate {
             queue_capacity: Some(7),
             auto_connect: Some(true),
             server_port: Some(9099),
+            lan_enabled: Some(false),
         })
         .unwrap();
 
@@ -1533,12 +1669,14 @@ mod tests {
         assert_eq!(state.config.queue_capacity, 7);
         assert!(state.config.auto_connect);
         assert_eq!(state.config.server_port, 9099);
+        assert!(!state.config.lan_enabled);
         assert_eq!(state.queue.capacity, 7);
 
         let persisted = PersistedConfig::load(&path);
         assert_eq!(persisted.queue_capacity, 7);
         assert!(persisted.auto_connect);
         assert_eq!(persisted.server_port, 9099);
+        assert!(!persisted.lan_enabled);
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1546,13 +1684,14 @@ mod tests {
     #[test]
     fn rejects_invalid_app_config() {
         let (path, dir) = temp_config("invalid");
-        let core = Core::new(path, Some(dir.join("missing-model")), false).unwrap();
+        let core = Core::new(path, Some(dir.join("missing-model")), true).unwrap();
 
         assert!(core
             .update_app_config(AppConfigUpdate {
                 queue_capacity: Some(0),
                 auto_connect: None,
                 server_port: None,
+                lan_enabled: None,
             })
             .is_err());
         assert!(core
@@ -1560,6 +1699,7 @@ mod tests {
                 queue_capacity: Some(501),
                 auto_connect: None,
                 server_port: None,
+                lan_enabled: None,
             })
             .is_err());
         assert!(core
@@ -1567,40 +1707,161 @@ mod tests {
                 queue_capacity: None,
                 auto_connect: None,
                 server_port: Some(0),
+                lan_enabled: None,
             })
             .is_err());
 
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn fresh_install_never_defaults_to_mock_tone_voice() {
+        let (path, dir) = temp_config("fresh-install");
+        let core = Core::new(path, None, false).unwrap();
+        let state = core.state();
+        assert_ne!(
+            state.engine.model, "tone",
+            "Fresh production install must never default to mock 'tone' voice"
+        );
+        assert!(
+            state.config.lan_url.starts_with("http://") && !state.config.lan_url.contains("<this-computer-ip>"),
+            "LAN URL must be a real resolved URL, got: {}",
+            state.config.lan_url
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn emote_stripping_and_silent_skip_suite() {
+        let t0 = Instant::now();
+        let (c1, _) = kittentts_rs::clean_text("Test multiple мови в одному sentence [laugh]", 240);
+        let (c2, _) = kittentts_rs::clean_text("Привіт [laugh] як справи [smile]?", 240);
+        let (c3, _) = kittentts_rs::clean_text("[laugh][cry]", 240);
+        let (c4, _) = kittentts_rs::clean_text("  [laugh]   [smile]  [complacent]  ", 240);
+        let elapsed = t0.elapsed();
+
+        println!(
+            "[Emote Stripping Suite] elapsed={:?}\n  c1 => {:?}\n  c2 => {:?}\n  c3 => {:?}\n  c4 => {:?}",
+            elapsed, c1, c2, c3, c4
+        );
+
+        assert_eq!(c1, "Test multiple мови в одному sentence");
+        assert!(!c1.contains("laugh"));
+        assert_eq!(c2, "Привіт як справи?");
+        assert!(!c2.contains("laugh") && !c2.contains("smile"));
+        assert_eq!(c3, "");
+        assert_eq!(c4, "");
+
+        let (path, dir) = temp_config("emote-skip");
+        let core = Core::new(path, Some(dir.join("missing-model")), true).unwrap();
+        core.speak("[laugh] [smile]").unwrap();
+        assert_eq!(
+            core.state().queue.items.len(),
+            0,
+            "Emote-only messages must be skipped silently without queuing"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
-    async fn mixed_language_synthesizes_both_languages() {
-        let (path, dir) = temp_config("mixed");
-        let core = Core::new(path, Some(dir.join("missing-model")), false).unwrap();
+    async fn mixed_uk_en_proportions_completeness_and_latency_benchmark() {
+        let (path, dir) = temp_config("mixed-bench");
+        let core = Core::new(path, Some(dir.join("missing-model")), true).unwrap();
+        let g2p = kittentts_rs::EnglishG2p::new();
 
-        let item = QueueItem {
-            id: 1,
-            user: "Alex".into(),
-            unique_id: "alex".into(),
-            text: "Hi Dear це тестування змішування language so it can be both languages simultaneously".into(),
-            raw: "Hi Dear це тестування змішування language so it can be both languages simultaneously".into(),
-            language: language::AUTO.into(),
-            priority: Priority::Normal,
-            kind: "chat".into(),
-            voice: "Bella".into(),
-            speed: 1.0,
-            created_at: 0,
-        };
+        let cases = [
+            (
+                "50/50 Mix (Target Case)",
+                "Test multiple мови в одному sentence [laugh]",
+                vec!["мультіпл", "сентенс", "мови", "одному"],
+                vec!["ˈmʌltɪpəl", "ˈsɛntəns"],
+            ),
+            (
+                "80/20 Mostly Ukrainian",
+                "Привіт стрімер, сьогодні дуже cool вайб на цьому live ефірі [smile]",
+                vec!["привіт", "стрімер", "кул", "лайв", "ефірі"],
+                vec!["kuːl", "laɪv"],
+            ),
+            (
+                "20/80 Mostly English",
+                "Hello everyone, цей stream looks absolutely amazing сьогодні [laugh]",
+                vec!["хеллоу", "стрім", "лукс", "амейзінг", "сьогодні"],
+                vec!["stɹiːm", "lʊks"],
+            ),
+            (
+                "1:1 Alternating Words",
+                "One один two два three три four чотири end кінець",
+                vec!["ван", "один", "ту", "два", "срі", "три", "фор", "чотири", "енд", "кінець"],
+                vec!["wʌn", "tuː", "θɹiː", "fɔːɹ", "ɛnd"],
+            ),
+        ];
 
-        let samples = core.synthesize_item(&item).await.unwrap();
-        assert!(!samples.is_empty());
+        println!("\n=== Mixed UK/EN Proportions, Phonetics & Latency Benchmark ===");
+        for (idx, (label, input, expected_uk_substrings, expected_ipa_substrings)) in
+            cases.iter().enumerate()
+        {
+            let t0 = Instant::now();
+            let (cleaned, _) = kittentts_rs::clean_text(input, 240);
+            let uk_normalized = language::normalize_mixed_for_uk(&cleaned);
+            let ipa = g2p.phonemize(&cleaned).unwrap();
+
+            let item = QueueItem {
+                id: (idx + 1) as u64,
+                user: "Tester".into(),
+                unique_id: "tester".into(),
+                text: input.to_string(),
+                raw: input.to_string(),
+                language: language::AUTO.into(),
+                priority: Priority::Normal,
+                kind: "chat".into(),
+                voice: "Bella".into(),
+                speed: 1.0,
+                created_at: 0,
+            };
+
+            let samples = core.synthesize_item(&item).await.unwrap();
+            let elapsed = t0.elapsed();
+            let duration_ms = wav::duration_ms(samples.len(), kittentts_rs::SAMPLE_RATE);
+
+            println!(
+                "[{label}]\n  Input:         {input}\n  Cleaned:       {cleaned}\n  UK Normalized: {uk_normalized}\n  IPA:           {ipa}\n  Audio:         {} samples ({duration_ms} ms)\n  Latency:       {:?}",
+                samples.len(),
+                elapsed
+            );
+
+            assert!(!cleaned.contains('['), "Bracketed emotes must be stripped");
+            for expected_uk in expected_uk_substrings {
+                assert!(
+                    uk_normalized.to_lowercase().contains(expected_uk),
+                    "Case '{label}' missing expected UK phonetic '{expected_uk}' in '{uk_normalized}'"
+                );
+            }
+            for expected_ipa in expected_ipa_substrings {
+                assert!(
+                    ipa.contains(expected_ipa),
+                    "Case '{label}' missing expected IPA '{expected_ipa}' in '{ipa}'"
+                );
+            }
+
+            let min_expected_ms = (uk_normalized.chars().count() as u64 * 35).max(1000);
+            assert!(
+                duration_ms >= min_expected_ms,
+                "Audio duration ({duration_ms} ms) too short for full sentence ({min_expected_ms} ms expected)"
+            );
+            assert!(
+                elapsed.as_millis() < 500,
+                "Single-pass synthesis took too long: {:?}",
+                elapsed
+            );
+        }
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn persists_and_clamps_volume_and_serializes_waiting_status() {
         let (path, dir) = temp_config("volume");
-        let core = Core::new(path.clone(), Some(dir.join("missing-model")), false).unwrap();
+        let core = Core::new(path.clone(), Some(dir.join("missing-model")), true).unwrap();
         assert!((core.state().settings.volume - 1.0).abs() < f32::EPSILON);
 
         let mut settings = core.settings();

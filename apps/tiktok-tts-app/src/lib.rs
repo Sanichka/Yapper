@@ -2,13 +2,13 @@
 
 pub mod android_bridge;
 pub mod audio_sink;
-mod config;
+pub mod config;
 pub mod core;
 #[cfg(feature = "desktop")]
 mod desktop;
-mod edge;
+pub mod edge;
 pub mod models;
-mod server;
+pub mod server;
 
 #[cfg(all(not(feature = "onnx"), not(feature = "onnx-dynamic")))]
 compile_error!(

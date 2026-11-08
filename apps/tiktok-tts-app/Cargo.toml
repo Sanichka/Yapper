@@ -24,6 +24,7 @@ axum.workspace = true
 base64.workspace = true
 kittentts-rs = { path = "../../crates/kittentts-rs", default-features = false }
 chrono.workspace = true
+dirs.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 uuid.workspace = true
@@ -48,4 +49,8 @@ jni = "0.21"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }
+
 

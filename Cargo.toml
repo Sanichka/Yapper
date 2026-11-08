@@ -3,7 +3,7 @@ members = ["crates/tiklive-rs", "crates/kittentts-rs", "apps/tiktok-tts-app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT"
@@ -20,6 +20,7 @@ libloading = "0.8"
 uuid = { version = "1", features = ["v4"] }
 nanomp3 = "0.2.0"
 chrono = "0.4.35"
+dirs = "7"
 npyz = { version = "0.9.1", features = ["npz"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray"] }
 prost = "0.14"

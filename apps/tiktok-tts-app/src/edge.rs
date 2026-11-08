@@ -1,9 +1,10 @@
-//! Microsoft Edge online voice engine for languages KittenTTS does not cover.
+//! Microsoft Edge online neural voice engine for Ukrainian and zero-config English fallback.
 //!
-//! KittenTTS 0.8 only speaks English, so Ukrainian chat is synthesized with
-//! Microsoft Edge neural voices over the internet (no API key, no login). The
-//! returned MP3 is decoded to 24 kHz mono PCM, the same format the rest of the
-//! pipeline uses.
+//! KittenTTS 0.8 speaks English locally when an ONNX model is installed.
+//! Ukrainian chat (and fresh installations before a local ONNX model is downloaded)
+//! are synthesized with Microsoft Edge neural voices over the internet (no API key,
+//! no login). The returned MP3 is decoded to 24 kHz mono PCM, the same format the
+//! rest of the pipeline uses.
 //!
 //! Uses `tokio-tungstenite` with `rustls-tls-webpki-roots` so it works across
 //! desktop and mobile (Android/iOS) without requiring OS platform verifiers.
@@ -12,7 +13,7 @@ use std::sync::OnceLock;
 
 use futures_util::{SinkExt, StreamExt};
 use kittentts_rs::{
-    EngineKind, EngineStatus, SynthRequest, TtsEngine, TtsError, SAMPLE_RATE,
+    strip_emotes, EngineKind, EngineStatus, SynthRequest, TtsEngine, TtsError, SAMPLE_RATE, VOICES,
 };
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -33,28 +34,66 @@ pub fn ensure_default_crypto_provider() {
     });
 }
 
+/// Maps local KittenTTS voice aliases or Edge voice IDs to valid Edge neural voices.
+pub fn resolve_edge_voice(voice: &str, text: &str) -> &'static str {
+    let trimmed = voice.trim();
+    match trimmed {
+        "uk-UA-PolinaNeural" => return "uk-UA-PolinaNeural",
+        "uk-UA-OstapNeural" => return "uk-UA-OstapNeural",
+        "en-US-AriaNeural" => return "en-US-AriaNeural",
+        "en-US-GuyNeural" => return "en-US-GuyNeural",
+        "en-US-JennyNeural" => return "en-US-JennyNeural",
+        "en-US-ChristopherNeural" => return "en-US-ChristopherNeural",
+        _ => {}
+    }
+
+    if kittentts_rs::language::has_cyrillic(text) {
+        return match trimmed.to_ascii_lowercase().as_str() {
+            "jasper" | "bruno" | "hugo" | "leo" => "uk-UA-OstapNeural",
+            _ => "uk-UA-PolinaNeural",
+        };
+    }
+
+    match trimmed.to_ascii_lowercase().as_str() {
+        "bella" | "expr-voice-2-f" => "en-US-AriaNeural",
+        "jasper" | "expr-voice-2-m" => "en-US-GuyNeural",
+        "luna" | "expr-voice-3-f" => "en-US-JennyNeural",
+        "bruno" | "expr-voice-3-m" => "en-US-ChristopherNeural",
+        "rosie" | "expr-voice-4-f" => "en-US-AriaNeural",
+        "hugo" | "expr-voice-4-m" => "en-US-GuyNeural",
+        "kiki" | "expr-voice-5-f" => "en-US-JennyNeural",
+        "leo" | "expr-voice-5-m" => "en-US-ChristopherNeural",
+        _ => "en-US-AriaNeural",
+    }
+}
+
 #[derive(Default)]
 pub struct EdgeEngine;
 
 impl TtsEngine for EdgeEngine {
     fn status(&self) -> EngineStatus {
+        let mut voices: Vec<String> = VOICES.iter().map(|v| (*v).to_string()).collect();
+        voices.extend(
+            kittentts_rs::language::UKRAINIAN_VOICES
+                .iter()
+                .map(|v| (*v).to_string()),
+        );
         EngineStatus {
             kind: EngineKind::Edge,
             model: "Microsoft Edge Read Aloud (online)".into(),
             sample_rate: SAMPLE_RATE,
-            voices: kittentts_rs::language::UKRAINIAN_VOICES
-                .iter()
-                .map(|v| v.to_string())
-                .collect(),
+            voices,
             threads: 0,
         }
     }
 
     fn synthesize(&self, request: &SynthRequest) -> kittentts_rs::Result<Vec<f32>> {
-        let text = request.text.trim();
+        let cleaned = strip_emotes(&request.text);
+        let text = cleaned.trim();
         if text.is_empty() {
             return Err(TtsError::BadText("empty text".into()));
         }
+        let voice = resolve_edge_voice(&request.voice, text);
         let rate =
             (((request.speed.clamp(0.5, 2.0) - 1.0) * 100.0).round() as i32).clamp(-50, 100);
 
@@ -64,7 +103,7 @@ impl TtsEngine for EdgeEngine {
                     .enable_all()
                     .build()
                     .map_err(|e| TtsError::Service(e.to_string()))?;
-                rt.block_on(synthesize_via_edge(text, &request.voice, rate))
+                rt.block_on(synthesize_via_edge(text, voice, rate))
             })
             .join()
             .map_err(|_| TtsError::Service("Edge TTS worker thread panicked".into()))?
@@ -89,8 +128,17 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
-pub async fn synthesize_via_edge(text: &str, voice: &str, rate: i32) -> kittentts_rs::Result<Vec<u8>> {
+pub async fn synthesize_via_edge(
+    text: &str,
+    voice: &str,
+    rate: i32,
+) -> kittentts_rs::Result<Vec<u8>> {
     ensure_default_crypto_provider();
+    let cleaned = strip_emotes(text);
+    let text = cleaned.trim();
+    if text.is_empty() {
+        return Err(TtsError::BadText("empty text".into()));
+    }
 
     let connection_id = uuid::Uuid::new_v4().simple().to_string();
     let sec_ms_gec = drm::generate_sec_ms_gec();
@@ -129,8 +177,13 @@ pub async fn synthesize_via_edge(text: &str, voice: &str, rate: i32) -> kittentt
 
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let escaped_text = escape_xml(text);
+    let xml_lang = if voice.starts_with("uk-UA-") {
+        "uk-UA"
+    } else {
+        "en-US"
+    };
     let ssml = format!(
-        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><voice name='{voice}'><prosody pitch='{:+0}Hz' rate='{:+}%' volume='{:+0}%'>{escaped_text}</prosody></voice></speak>",
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{xml_lang}'><voice name='{voice}'><prosody pitch='{:+0}Hz' rate='{:+}%' volume='{:+0}%'>{escaped_text}</prosody></voice></speak>",
         0, rate, 0
     );
     let ssml_msg = format!(
@@ -158,7 +211,7 @@ pub async fn synthesize_via_edge(text: &str, voice: &str, rate: i32) -> kittentt
                 }
             }
             Message::Close(frame) => {
-                eprintln!("Edge TTS closed: {:?}", frame);
+                tracing::debug!("Edge TTS closed: {:?}", frame);
                 break;
             }
             _ => {}
@@ -194,6 +247,21 @@ fn decode_mp3(bytes: &[u8]) -> kittentts_rs::Result<Vec<f32>> {
     }
     if samples.is_empty() {
         return Err(TtsError::EmptyAudio);
+    }
+    let pad = (SAMPLE_RATE as usize) * 35 / 1000;
+    let threshold = 0.004_f32;
+    let start = samples
+        .iter()
+        .position(|&s| s.abs() > threshold)
+        .map(|idx| idx.saturating_sub(pad))
+        .unwrap_or(0);
+    let end = samples
+        .iter()
+        .rposition(|&s| s.abs() > threshold)
+        .map(|idx| (idx + 1 + pad).min(samples.len()))
+        .unwrap_or(samples.len());
+    if end > start {
+        samples = samples[start..end].to_vec();
     }
     Ok(samples)
 }
@@ -237,8 +305,21 @@ mod tests {
         let max = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         println!("Edge samples count={}, min={}, max={}", samples.len(), min, max);
         let pcm = crate::audio_sink::samples_to_pcm16_le(&samples);
-        let pcm_min = pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).min().unwrap_or(0);
-        let pcm_max = pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).max().unwrap_or(0);
-        println!("PCM bytes count={}, pcm_min={}, pcm_max={}", pcm.len(), pcm_min, pcm_max);
+        let pcm_min = pcm
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .min()
+            .unwrap_or(0);
+        let pcm_max = pcm
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .max()
+            .unwrap_or(0);
+        println!(
+            "PCM bytes count={}, pcm_min={}, pcm_max={}",
+            pcm.len(),
+            pcm_min,
+            pcm_max
+        );
     }
 }

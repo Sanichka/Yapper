@@ -134,8 +134,22 @@ jobs:
             libxdo-dev \
             patchelf
 
-      - name: Install frontend dependencies
-        run: npm ci --prefix apps/tiktok-tts-app/ui
+      - name: Install and build frontend assets
+        run: |
+          npm ci --prefix apps/tiktok-tts-app/ui
+          npm --prefix apps/tiktok-tts-app/ui run build
+
+      - name: Bundle default KittenTTS model weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL_DIR="models/kitten-tts-mini-0.8"
+          mkdir -p "$MODEL_DIR"
+          for file in config.json voices.npz kitten_tts_mini_v0_8.onnx; do
+            if [ ! -f "$MODEL_DIR/$file" ]; then
+              curl --retry 5 --retry-all-errors -fSL "https://huggingface.co/KittenML/kitten-tts-mini-0.8/resolve/main/$file" -o "$MODEL_DIR/$file"
+            fi
+          done
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
@@ -270,8 +284,22 @@ jobs:
           echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
-      - name: Install frontend dependencies
-        run: npm ci --prefix apps/tiktok-tts-app/ui
+      - name: Install and build frontend assets
+        run: |
+          npm ci --prefix apps/tiktok-tts-app/ui
+          npm --prefix apps/tiktok-tts-app/ui run build
+
+      - name: Bundle default KittenTTS model weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL_DIR="models/kitten-tts-mini-0.8"
+          mkdir -p "$MODEL_DIR"
+          for file in config.json voices.npz kitten_tts_mini_v0_8.onnx; do
+            if [ ! -f "$MODEL_DIR/$file" ]; then
+              curl --retry 5 --retry-all-errors -fSL "https://huggingface.co/KittenML/kitten-tts-mini-0.8/resolve/main/$file" -o "$MODEL_DIR/$file"
+            fi
+          done
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked

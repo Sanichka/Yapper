@@ -15,6 +15,8 @@ pub const VOICES: [&str; 8] = [
     "Bella", "Jasper", "Luna", "Bruno", "Rosie", "Hugo", "Kiki", "Leo",
 ];
 
+static EMOTE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\]]{1,32}\]").expect("emote regex"));
 static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(?:https?://|www\.)\S+|\b\S+\.(?:com|net|org|io|gg|co|me|tv|link|ly|app)\b\S*",
@@ -103,7 +105,7 @@ pub struct Prepared {
     pub raw: String,
     /// Final text sent to the TTS engine, including the template.
     pub spoken: String,
-    /// Resolved spoken language: `en` or `uk`.
+    /// Resolved spoken language: `en`, `uk`, or `auto`.
     pub language: String,
     pub truncated: bool,
     pub transliterated: bool,
@@ -152,7 +154,8 @@ impl TextPipeline {
         }
 
         let language = resolve_language(&settings.language, &raw);
-        let rendered = render_template(&settings.template, user, unique_id, &raw);
+        let clean_user = strip_emotes(user);
+        let rendered = render_template(&settings.template, &clean_user, unique_id, &raw);
         let (spoken, transliterated) =
             maybe_transliterate(&rendered, language, settings.transliterate);
         Ok(Prepared {
@@ -179,20 +182,22 @@ impl TextPipeline {
         if diamonds < settings.min_gift_diamonds {
             return Err(FilterReason::GiftTooSmall);
         }
+        let clean_user = strip_emotes(user);
+        let clean_gift = strip_emotes(gift);
         let line = settings
             .gift_template
-            .replace("{user}", user)
+            .replace("{user}", &clean_user)
             .replace("{username}", unique_id)
-            .replace("{gift}", gift)
+            .replace("{gift}", &clean_gift)
             .replace("{count}", &count.to_string());
-        let line = SPACE_RE.replace_all(line.trim(), " ").to_string();
+        let line = strip_emotes(&line);
         if line.is_empty() {
             return Err(FilterReason::Empty);
         }
         let language = resolve_language(&settings.language, &line);
         let (spoken, transliterated) = maybe_transliterate(&line, language, settings.transliterate);
         Ok(Prepared {
-            raw: format!("{gift} x{count}"),
+            raw: format!("{clean_gift} x{count}"),
             spoken,
             language: language.into(),
             truncated: false,
@@ -229,7 +234,7 @@ impl TextPipeline {
 }
 
 /// Transliterates only when a message will be spoken by the English
-/// KittenTTS voice; Ukrainian text is always kept as written.
+/// KittenTTS voice; Ukrainian and Auto mixed text keep their Cyrillic script.
 fn maybe_transliterate(line: &str, language: &str, transliterate: bool) -> (String, bool) {
     if transliterate && language == language::ENGLISH && !line.is_ascii() {
         let ascii = any_ascii(line);
@@ -240,11 +245,37 @@ fn maybe_transliterate(line: &str, language: &str, transliterate: bool) -> (Stri
     (line.to_string(), false)
 }
 
-/// Strips URLs, emojis, zero-width junk and spam runs, then truncates.
-/// The original script is preserved (no transliteration here).
+/// Strips TikTok bracketed emote codes matching `\[[^\]]{1,32}\]` (e.g., `[laugh]`,
+/// `[cry]`, `[smile]`, `[angry]`, `[complacent]`, `[flushed]`) and collapses whitespace.
+pub fn strip_emotes(text: &str) -> String {
+    let without_emotes = EMOTE_RE.replace_all(text, " ");
+    let collapsed = SPACE_RE.replace_all(without_emotes.trim(), " ");
+    collapse_punct_spaces(&collapsed)
+}
+
+fn collapse_punct_spaces(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == ' '
+            && matches!(
+                chars.get(idx + 1),
+                Some('?' | '!' | '.' | ',' | ';' | ':')
+            )
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Strips TikTok bracketed emotes, URLs, emojis, zero-width junk and spam runs,
+/// then truncates. The original script is preserved (no transliteration here).
 /// Returns the cleaned text and whether it was truncated.
 pub fn clean_text(text: &str, max_len: usize) -> (String, bool) {
-    let mut cleaned = URL_RE.replace_all(text, " ").into_owned();
+    let without_emotes = EMOTE_RE.replace_all(text, " ");
+    let mut cleaned = URL_RE.replace_all(&without_emotes, " ").into_owned();
     cleaned.retain(|ch| {
         !matches!(ch as u32,
             0x1F000..=0x1FAFF  // emoji & pictographs
@@ -259,10 +290,15 @@ pub fn clean_text(text: &str, max_len: usize) -> (String, bool) {
     });
     cleaned = collapse_repeats(&cleaned);
     cleaned = SPACE_RE.replace_all(cleaned.trim(), " ").into_owned();
+    cleaned = collapse_punct_spaces(&cleaned);
     cleaned = cleaned
         .trim_matches(|c: char| c == '"' || c == '\'')
         .trim()
         .to_string();
+
+    if cleaned.is_empty() {
+        return (String::new(), false);
+    }
 
     let limit = max_len.max(1);
     let mut truncated = false;
@@ -356,6 +392,31 @@ mod tests {
         assert!(!text.contains("!!!!"));
         assert!(text.contains("hi"));
         assert!(text.contains("now!!"));
+    }
+
+    #[test]
+    fn strips_tiktok_bracketed_emotes() {
+        assert_eq!(
+            sanitize("Test multiple мови в одному sentence [laugh]", MAX_LEN),
+            "Test multiple мови в одному sentence"
+        );
+        assert_eq!(
+            sanitize("Привіт [laugh] як справи [smile]?", MAX_LEN),
+            "Привіт як справи?"
+        );
+        assert_eq!(sanitize("[laugh][cry]", MAX_LEN), "");
+        assert_eq!(sanitize("[laugh] [smile] [complacent] [flushed]", MAX_LEN), "");
+
+        let p = pipeline();
+        let settings = TtsSettings {
+            cooldown_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            p.prepare_chat(&settings, "User", "user", "[laugh] [smile]")
+                .unwrap_err(),
+            FilterReason::Empty
+        );
     }
 
     #[test]

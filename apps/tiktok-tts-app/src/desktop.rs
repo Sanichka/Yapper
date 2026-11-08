@@ -131,6 +131,11 @@ pub fn run() {
             let synth = core.clone();
             tauri::async_runtime::spawn(async move { synth.run_synth_loop().await });
 
+            let lan_core = core.clone();
+            tauri::async_runtime::spawn(async move {
+                lan_core.enable_background_lan_server();
+            });
+
             let mut events = core.subscribe();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
