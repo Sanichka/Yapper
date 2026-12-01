@@ -236,15 +236,27 @@ pub struct FollowInfo {
 }
 
 #[derive(Clone, PartialEq, ProstMessage)]
+pub struct SubscribeInfo {
+    #[prost(bool, tag = "1")]
+    pub qualifying: bool,
+    #[prost(bool, tag = "2")]
+    pub is_subscriber: bool,
+}
+
+#[derive(Clone, PartialEq, ProstMessage)]
 pub struct UserIdentity {
     #[prost(bool, tag = "1")]
     pub is_gifter: bool,
     #[prost(bool, tag = "2")]
     pub is_subscriber: bool,
+    #[prost(bool, tag = "3")]
+    pub is_mutual_following: bool,
     #[prost(bool, tag = "4")]
     pub is_follower: bool,
     #[prost(bool, tag = "5")]
     pub is_moderator: bool,
+    #[prost(bool, tag = "6")]
+    pub is_anchor: bool,
 }
 
 /// User field 12 of a gifter badge: the level is `extra.field5`.
@@ -282,6 +294,8 @@ pub struct User {
     pub unique_id: String,
     #[prost(message, repeated, tag = "64")]
     pub badges: Vec<UserBadge>,
+    #[prost(message, optional, tag = "1027")]
+    pub subscribe_info: Option<SubscribeInfo>,
 }
 
 #[derive(Clone, PartialEq, ProstMessage)]
@@ -505,10 +519,41 @@ fn gifter_level(user: Option<&User>) -> Option<u32> {
     None
 }
 
+#[derive(Clone, Copy, Default)]
+struct AuthorFlags {
+    is_follower: bool,
+    is_subscriber: bool,
+    is_moderator: bool,
+    is_anchor: bool,
+}
+
+fn author_flags(user: Option<&User>, identity: Option<&UserIdentity>) -> AuthorFlags {
+    let follow_status_follower = user
+        .and_then(|u| u.follow_info.as_ref())
+        .map(|f| f.follow_status >= 1)
+        .unwrap_or(false);
+    let user_subscribe_info_subscriber = user
+        .and_then(|u| u.subscribe_info.as_ref())
+        .map(|s| s.is_subscriber)
+        .unwrap_or(false);
+
+    AuthorFlags {
+        is_follower: identity
+            .map(|i| i.is_follower || i.is_mutual_following)
+            .unwrap_or(false)
+            || follow_status_follower,
+        is_subscriber: identity.map(|i| i.is_subscriber).unwrap_or(false)
+            || user_subscribe_info_subscriber,
+        is_moderator: identity.map(|i| i.is_moderator).unwrap_or(false),
+        is_anchor: identity.map(|i| i.is_anchor).unwrap_or(false),
+    }
+}
+
 fn decode_user(user: Option<&User>, identity: Option<&UserIdentity>) -> LiveUser {
     let Some(user) = user else {
         return LiveUser::default();
     };
+    let flags = author_flags(Some(user), identity);
     let follow_status = user
         .follow_info
         .as_ref()
@@ -528,9 +573,12 @@ fn decode_user(user: Option<&User>, identity: Option<&UserIdentity>) -> LiveUser
         following_count: user.follow_info.as_ref().map(|f| f.following_count),
         follow_status,
         is_gifter: identity.map(|i| i.is_gifter),
-        is_subscriber: identity.map(|i| i.is_subscriber),
-        is_follower: identity.map(|i| i.is_follower),
+        is_subscriber: (identity.is_some() || user.subscribe_info.is_some())
+            .then_some(flags.is_subscriber),
+        is_follower: (identity.is_some() || user.follow_info.is_some())
+            .then_some(flags.is_follower),
         is_moderator: identity.map(|i| i.is_moderator),
+        is_anchor: identity.map(|i| i.is_anchor),
     }
 }
 
@@ -547,6 +595,7 @@ pub fn decode_live_event(method: &str, payload: &[u8]) -> Option<LiveEvent> {
         "WebcastChatMessage" => {
             let m = ChatMessage::decode(payload).ok()?;
             let h = header(m.common.as_ref());
+            let flags = author_flags(m.user.as_ref(), m.user_identity.as_ref());
             LiveEvent::Chat {
                 timestamp: h.timestamp,
                 msg_id: h.msg_id,
@@ -557,6 +606,10 @@ pub fn decode_live_event(method: &str, payload: &[u8]) -> Option<LiveEvent> {
                     .iter()
                     .map(|e| decode_emote(e.emote.as_ref()))
                     .collect(),
+                is_follower: flags.is_follower,
+                is_subscriber: flags.is_subscriber,
+                is_moderator: flags.is_moderator,
+                is_anchor: flags.is_anchor,
             }
         }
         "WebcastGiftMessage" => {
@@ -667,12 +720,17 @@ pub fn decode_live_event(method: &str, payload: &[u8]) -> Option<LiveEvent> {
             if emotes.is_empty() {
                 return None;
             }
+            let flags = author_flags(m.user.as_ref(), m.user_identity.as_ref());
             LiveEvent::Chat {
                 timestamp: h.timestamp,
                 msg_id: h.msg_id,
                 user: decode_user(m.user.as_ref(), m.user_identity.as_ref()),
                 comment: String::new(),
                 emotes,
+                is_follower: flags.is_follower,
+                is_subscriber: flags.is_subscriber,
+                is_moderator: flags.is_moderator,
+                is_anchor: flags.is_anchor,
             }
         }
         "WebcastControlMessage" => {
@@ -823,6 +881,178 @@ mod tests {
             } => {
                 assert!(streaking);
                 assert_eq!(total_diamonds, 6);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_message_decodes_identity_and_fallback_flags() {
+        // Case 1: distinct follower vs subscriber flags on UserIdentity
+        let follower_only = ChatMessage {
+            user: Some(User {
+                id: 101,
+                nickname: "Follower".into(),
+                unique_id: "follower_1".into(),
+                ..Default::default()
+            }),
+            comment: "hi".into(),
+            user_identity: Some(UserIdentity {
+                is_follower: true,
+                is_subscriber: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match decode_live_event("WebcastChatMessage", &follower_only.encode_to_vec()).unwrap() {
+            LiveEvent::Chat {
+                is_follower,
+                is_subscriber,
+                is_moderator,
+                is_anchor,
+                ..
+            } => {
+                assert!(is_follower);
+                assert!(!is_subscriber);
+                assert!(!is_moderator);
+                assert!(!is_anchor);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Case 2: paid subscriber only (not follower)
+        let subscriber_only = ChatMessage {
+            user: Some(User {
+                id: 102,
+                nickname: "Sub".into(),
+                unique_id: "sub_1".into(),
+                ..Default::default()
+            }),
+            comment: "sub hi".into(),
+            user_identity: Some(UserIdentity {
+                is_follower: false,
+                is_subscriber: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match decode_live_event("WebcastChatMessage", &subscriber_only.encode_to_vec()).unwrap() {
+            LiveEvent::Chat {
+                is_follower,
+                is_subscriber,
+                is_moderator,
+                is_anchor,
+                ..
+            } => {
+                assert!(!is_follower);
+                assert!(is_subscriber);
+                assert!(!is_moderator);
+                assert!(!is_anchor);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Case 3: mutual following + anchor + moderator on UserIdentity
+        let mutual_and_anchor = ChatMessage {
+            user: Some(User {
+                id: 103,
+                nickname: "Host".into(),
+                unique_id: "host_1".into(),
+                ..Default::default()
+            }),
+            comment: "welcome".into(),
+            user_identity: Some(UserIdentity {
+                is_mutual_following: true,
+                is_moderator: true,
+                is_anchor: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match decode_live_event("WebcastChatMessage", &mutual_and_anchor.encode_to_vec()).unwrap() {
+            LiveEvent::Chat {
+                is_follower,
+                is_subscriber,
+                is_moderator,
+                is_anchor,
+                user,
+                ..
+            } => {
+                assert!(is_follower);
+                assert!(!is_subscriber);
+                assert!(is_moderator);
+                assert!(is_anchor);
+                assert_eq!(user.is_anchor, Some(true));
+                assert_eq!(user.is_moderator, Some(true));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Case 4: fallback via User.follow_info.follow_status >= 1 & User.subscribe_info.is_subscriber
+        let fallback = ChatMessage {
+            user: Some(User {
+                id: 104,
+                nickname: "Fallback".into(),
+                unique_id: "fallback_1".into(),
+                follow_info: Some(FollowInfo {
+                    follow_status: 2,
+                    ..Default::default()
+                }),
+                subscribe_info: Some(SubscribeInfo {
+                    qualifying: true,
+                    is_subscriber: true,
+                }),
+                ..Default::default()
+            }),
+            comment: "fallback".into(),
+            user_identity: None,
+            ..Default::default()
+        };
+        match decode_live_event("WebcastChatMessage", &fallback.encode_to_vec()).unwrap() {
+            LiveEvent::Chat {
+                is_follower,
+                is_subscriber,
+                user,
+                ..
+            } => {
+                assert!(is_follower);
+                assert!(is_subscriber);
+                assert_eq!(user.follow_status, Some(FollowStatus::Friend));
+                assert_eq!(user.is_follower, Some(true));
+                assert_eq!(user.is_subscriber, Some(true));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn like_message_decodes_count_and_total_likes() {
+        let message = LikeMessage {
+            common: Some(Common {
+                msg_id: 77,
+                create_time: 1_700_000_000_000,
+                ..Default::default()
+            }),
+            count: 15,
+            total: 12_345,
+            user: Some(User {
+                id: 99,
+                nickname: "Liker".into(),
+                unique_id: "liker_99".into(),
+                ..Default::default()
+            }),
+        };
+        let event = decode_live_event("WebcastLikeMessage", &message.encode_to_vec()).unwrap();
+        match event {
+            LiveEvent::Like {
+                like_count,
+                total_like_count,
+                user,
+                ..
+            } => {
+                assert_eq!(like_count, 15);
+                assert_eq!(total_like_count, 12_345);
+                assert_eq!(user.unique_id, "liker_99");
             }
             other => panic!("unexpected event: {other:?}"),
         }

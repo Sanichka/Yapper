@@ -1,5 +1,6 @@
 //! Application core: connection lifecycle, filtering, queue and synthesis.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -8,7 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use kittentts_rs::language;
 use kittentts_rs::queue::QueueSnapshot;
-use kittentts_rs::text::{FilterReason, TextPipeline, TtsSettings};
+use kittentts_rs::text::{
+    sanitize_like_milestones, FilterReason, LikeAlertMode, TextPipeline, TtsSettings,
+    DEFAULT_LIKE_ALERT_TEMPLATE, MIN_LIKE_EVERY_STEP,
+};
 use kittentts_rs::{
     create_engine, wav, wav_bytes, BoundedQueue, EngineStatus, Priority, PushOutcome, QueueItem,
     SynthRequest, TtsEngine, TtsError, SAMPLE_RATE,
@@ -16,7 +20,7 @@ use kittentts_rs::{
 use serde::{Deserialize, Serialize};
 use tiklive_rs::{
     normalize_username, ConnectOptions, ConnectionEvent, DisconnectReason, ErrorKind, LiveClient,
-    LiveError, LiveEvent, RoomStatus, SessionControl,
+    LiveError, LiveEvent, LiveUser, RoomStatus, SessionControl,
 };
 use tokio::sync::{broadcast, watch, Notify};
 
@@ -134,6 +138,183 @@ pub enum ServerEvent {
     ModelProgress(crate::models::ModelProgressEvent),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChatAuthorRoles {
+    pub is_follower: bool,
+    pub is_subscriber: bool,
+    pub is_moderator: bool,
+    pub is_anchor: bool,
+}
+
+/// Extracts stable lookup keys for caching live Follow / Subscribe events per session.
+pub fn user_cache_keys(user: &LiveUser) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    let uid = user.user_id.trim();
+    if !uid.is_empty() && uid != "0" {
+        keys.push(format!("id:{uid}"));
+    }
+    let handle = user.unique_id.trim().to_lowercase();
+    if !handle.is_empty() {
+        keys.push(format!("u:{handle}"));
+    }
+    keys
+}
+
+/// Evaluates the two-checkbox audience filter (Followers & Paid Subscribers).
+///
+/// - Neither checked -> everyone is allowed.
+/// - At least one checked -> anchor & moderators always pass, plus any viewer matching
+///   an enabled role either via protobuf flags or the live session caches.
+pub fn should_allow_chat_audience(
+    chat_only_followers: bool,
+    chat_only_subscribers: bool,
+    roles: ChatAuthorRoles,
+    keys: &[String],
+    session_followers: &HashSet<String>,
+    session_subscribers: &HashSet<String>,
+) -> bool {
+    if !chat_only_followers && !chat_only_subscribers {
+        return true;
+    }
+    if roles.is_anchor || roles.is_moderator {
+        return true;
+    }
+    let is_follower = roles.is_follower || keys.iter().any(|k| session_followers.contains(k));
+    let is_subscriber =
+        roles.is_subscriber || keys.iter().any(|k| session_subscribers.contains(k));
+    (chat_only_followers && is_follower) || (chat_only_subscribers && is_subscriber)
+}
+
+#[derive(Debug, Default)]
+struct AudienceSessionState {
+    active_room_id: Option<String>,
+    followers: HashSet<String>,
+    subscribers: HashSet<String>,
+}
+
+impl AudienceSessionState {
+    fn clear(&mut self) {
+        self.active_room_id = None;
+        self.followers.clear();
+        self.subscribers.clear();
+    }
+
+    fn record_follower(&mut self, user: &LiveUser) {
+        for key in user_cache_keys(user) {
+            self.followers.insert(key);
+        }
+    }
+
+    fn record_subscriber(&mut self, user: &LiveUser) {
+        for key in user_cache_keys(user) {
+            self.subscribers.insert(key);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LikeTrackerConfig {
+    pub enabled: bool,
+    pub mode: LikeAlertMode,
+    pub milestones: Vec<u64>,
+    pub every_step: u64,
+}
+
+impl From<&TtsSettings> for LikeTrackerConfig {
+    fn from(settings: &TtsSettings) -> Self {
+        Self {
+            enabled: settings.like_alerts_enabled,
+            mode: settings.like_alert_mode,
+            milestones: sanitize_like_milestones(settings.like_milestones.clone()),
+            every_step: settings.like_every_step.max(MIN_LIKE_EVERY_STEP),
+        }
+    }
+}
+
+/// Stateful, monotonic tracker for stream like milestones and intervals.
+#[derive(Debug, Clone, Default)]
+pub struct LikeMilestoneTracker {
+    high_water_mark: Option<u64>,
+    next_target: Option<u64>,
+}
+
+impl LikeMilestoneTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn high_water_mark(&self) -> Option<u64> {
+        self.high_water_mark
+    }
+
+    pub fn next_target(&self) -> Option<u64> {
+        self.next_target
+    }
+
+    /// Resets all tracking state (used on disconnect or room change).
+    pub fn reset(&mut self) {
+        self.high_water_mark = None;
+        self.next_target = None;
+    }
+
+    /// Recomputes the next upcoming threshold relative to the current high-water mark
+    /// when configuration changes mid-stream, without firing retroactively.
+    pub fn sync_config(&mut self, cfg: &LikeTrackerConfig) {
+        if let Some(hwm) = self.high_water_mark {
+            self.next_target = Self::compute_next_target(hwm, cfg);
+        }
+    }
+
+    /// Observes a cumulative `total_likes` count from a `LikeEvent`.
+    ///
+    /// - First packet after connect seeds `high_water_mark` without firing.
+    /// - Out-of-order / stale packets (`incoming_total <= high_water_mark`) are ignored.
+    /// - Bursts jumping across multiple thresholds coalesce into a single alert for the
+    ///   highest crossed milestone and advance `next_target` past all skipped ones.
+    pub fn observe(&mut self, incoming_total: u64, cfg: &LikeTrackerConfig) -> Option<u64> {
+        let Some(prev_hwm) = self.high_water_mark else {
+            self.high_water_mark = Some(incoming_total);
+            self.next_target = Self::compute_next_target(incoming_total, cfg);
+            return None;
+        };
+
+        if incoming_total <= prev_hwm {
+            return None;
+        }
+
+        self.high_water_mark = Some(incoming_total);
+        self.next_target = Self::compute_next_target(incoming_total, cfg);
+
+        if !cfg.enabled {
+            return None;
+        }
+
+        match cfg.mode {
+            LikeAlertMode::Milestones => cfg
+                .milestones
+                .iter()
+                .copied()
+                .filter(|&m| m > prev_hwm && m <= incoming_total)
+                .max(),
+            LikeAlertMode::Every => {
+                let step = cfg.every_step.max(MIN_LIKE_EVERY_STEP);
+                let highest = (incoming_total / step).saturating_mul(step);
+                (highest > prev_hwm && highest > 0).then_some(highest)
+            }
+        }
+    }
+
+    fn compute_next_target(hwm: u64, cfg: &LikeTrackerConfig) -> Option<u64> {
+        match cfg.mode {
+            LikeAlertMode::Milestones => cfg.milestones.iter().copied().find(|&m| m > hwm),
+            LikeAlertMode::Every => {
+                let step = cfg.every_step.max(MIN_LIKE_EVERY_STEP);
+                (hwm / step).saturating_add(1).checked_mul(step)
+            }
+        }
+    }
+}
+
 pub struct Core {
     config_path: PathBuf,
     config: Mutex<PersistedConfig>,
@@ -142,6 +323,8 @@ pub struct Core {
     pub event_tx: broadcast::Sender<ServerEvent>,
     queue: Mutex<BoundedQueue>,
     pipeline: TextPipeline,
+    audience_session: Mutex<AudienceSessionState>,
+    like_tracker: Mutex<LikeMilestoneTracker>,
     connection: Mutex<ConnectionState>,
     session: Mutex<Option<SessionControl>>,
     conn_cancel: Mutex<Option<Arc<Notify>>>,
@@ -230,6 +413,8 @@ impl Core {
             event_tx,
             queue: Mutex::new(BoundedQueue::new(queue_capacity)),
             pipeline: TextPipeline::new(),
+            audience_session: Mutex::new(AudienceSessionState::default()),
+            like_tracker: Mutex::new(LikeMilestoneTracker::new()),
             connection: Mutex::new(ConnectionState::default()),
             session: Mutex::new(None),
             conn_cancel: Mutex::new(None),
@@ -442,6 +627,12 @@ impl Core {
         if next.gift_template.trim().is_empty() {
             next.gift_template = TtsSettings::default().gift_template;
         }
+        next.like_milestones = sanitize_like_milestones(next.like_milestones);
+        next.like_every_step = next.like_every_step.max(MIN_LIKE_EVERY_STEP);
+        next.like_alert_template = truncate(&next.like_alert_template, 300);
+        if next.like_alert_template.trim().is_empty() {
+            next.like_alert_template = DEFAULT_LIKE_ALERT_TEMPLATE.to_string();
+        }
         next.blacklist = next
             .blacklist
             .into_iter()
@@ -450,6 +641,7 @@ impl Core {
             .take(200)
             .collect();
 
+        let like_cfg = LikeTrackerConfig::from(&next);
         {
             let mut config = self
                 .config
@@ -457,6 +649,9 @@ impl Core {
                 .map_err(|_| "config lock was poisoned".to_string())?;
             config.volume = next.volume;
             config.settings = next;
+        }
+        if let Ok(mut tracker) = self.like_tracker.lock() {
+            tracker.sync_config(&like_cfg);
         }
         self.pipeline.reset_cooldowns();
         self.save_config();
@@ -592,6 +787,31 @@ impl Core {
         Ok(())
     }
 
+    fn reset_session_trackers(&self) {
+        if let Ok(mut session) = self.audience_session.lock() {
+            session.clear();
+        }
+        if let Ok(mut tracker) = self.like_tracker.lock() {
+            tracker.reset();
+        }
+    }
+
+    fn on_room_connected(&self, room_id: &str) {
+        let mut changed = false;
+        if let Ok(mut session) = self.audience_session.lock() {
+            if session.active_room_id.as_deref() != Some(room_id) {
+                session.clear();
+                session.active_room_id = Some(room_id.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(mut tracker) = self.like_tracker.lock() {
+                tracker.reset();
+            }
+        }
+    }
+
     pub fn disconnect(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(cancel) = self.conn_cancel.lock().ok().and_then(|mut c| c.take()) {
@@ -600,6 +820,7 @@ impl Core {
         if let Some(control) = self.session.lock().ok().and_then(|mut s| s.take()) {
             control.disconnect();
         }
+        self.reset_session_trackers();
         if let Ok(mut state) = self.connection.lock() {
             let username = state.username.clone();
             *state = ConnectionState {
@@ -662,6 +883,7 @@ impl Core {
 
                 match event {
                     ConnectionEvent::Connected { room_id, room, .. } => {
+                        self.on_room_connected(&room_id);
                         let room = room.or_else(|| initial_room.take()).or_else(|| {
                             Some(RoomStatus {
                                 room_id,
@@ -683,6 +905,7 @@ impl Core {
                     }
                     ConnectionEvent::Event(event) => match event {
                         LiveEvent::StreamEnd { reason, .. } => {
+                            self.reset_session_trackers();
                             let msg = if reason.is_empty() {
                                 format!("Waiting for @{username} to go live...")
                             } else {
@@ -881,9 +1104,50 @@ impl Core {
     fn handle_live_event(&self, event: LiveEvent) {
         let settings = self.settings();
         match event {
-            LiveEvent::Chat { user, comment, .. } => {
+            LiveEvent::Chat {
+                user,
+                comment,
+                is_follower,
+                is_subscriber,
+                is_moderator,
+                is_anchor,
+                ..
+            } => {
                 self.stats_received.fetch_add(1, Ordering::Relaxed);
                 let display = user.display_name().to_string();
+                let keys = user_cache_keys(&user);
+                let roles = ChatAuthorRoles {
+                    is_follower,
+                    is_subscriber,
+                    is_moderator,
+                    is_anchor,
+                };
+                let allowed = self
+                    .audience_session
+                    .lock()
+                    .map(|session| {
+                        should_allow_chat_audience(
+                            settings.chat_only_followers,
+                            settings.chat_only_subscribers,
+                            roles,
+                            &keys,
+                            &session.followers,
+                            &session.subscribers,
+                        )
+                    })
+                    .unwrap_or(true);
+                if !allowed {
+                    self.stats_filtered.fetch_add(1, Ordering::Relaxed);
+                    let reason = match (settings.chat_only_followers, settings.chat_only_subscribers)
+                    {
+                        (true, true) => "followers & paid subscribers only",
+                        (true, false) => "followers only",
+                        (false, true) => "paid subscribers only",
+                        (false, false) => "audience filter",
+                    };
+                    self.emit_activity("chat", &display, &comment, "filtered", Some(reason.into()));
+                    return;
+                }
                 match self
                     .pipeline
                     .prepare_chat(&settings, &display, &user.unique_id, &comment)
@@ -962,7 +1226,47 @@ impl Core {
                     }
                 }
             }
+            LiveEvent::Like {
+                total_like_count, ..
+            } => {
+                let like_cfg = LikeTrackerConfig::from(&settings);
+                let triggered = self
+                    .like_tracker
+                    .lock()
+                    .ok()
+                    .and_then(|mut tracker| tracker.observe(total_like_count, &like_cfg));
+                if let Some(milestone) = triggered {
+                    self.stats_received.fetch_add(1, Ordering::Relaxed);
+                    match self.pipeline.prepare_like_alert(&settings, milestone) {
+                        Ok(prepared) => {
+                            self.push_item(
+                                "like",
+                                Priority::High,
+                                "Stream Likes".into(),
+                                String::new(),
+                                prepared.spoken,
+                                prepared.raw,
+                                &settings,
+                                &prepared.language,
+                            );
+                        }
+                        Err(reason) => {
+                            self.stats_filtered.fetch_add(1, Ordering::Relaxed);
+                            self.emit_activity(
+                                "like",
+                                "Stream Likes",
+                                &format!("{milestone} likes"),
+                                "filtered",
+                                Some(filter_message(&reason)),
+                            );
+                        }
+                    }
+                }
+            }
             LiveEvent::Follow { user, .. } => {
+                if let Ok(mut session) = self.audience_session.lock() {
+                    session.record_follower(&user);
+                }
                 self.emit_activity("follow", user.display_name(), "followed", "seen", None);
             }
             LiveEvent::Share { user, .. } => {
@@ -977,6 +1281,9 @@ impl Core {
             LiveEvent::Subscribe {
                 user, sub_month, ..
             } => {
+                if let Ok(mut session) = self.audience_session.lock() {
+                    session.record_subscriber(&user);
+                }
                 self.emit_activity(
                     "subscribe",
                     user.display_name(),
@@ -1875,6 +2182,387 @@ mod tests {
 
         let waiting_json = serde_json::to_string(&ConnStatus::WaitingForStream).unwrap();
         assert_eq!(waiting_json, "\"waiting\"");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audience_filter_truth_table() {
+        let regular = ChatAuthorRoles::default();
+        let follower = ChatAuthorRoles {
+            is_follower: true,
+            ..Default::default()
+        };
+        let subscriber = ChatAuthorRoles {
+            is_subscriber: true,
+            ..Default::default()
+        };
+        let both_roles = ChatAuthorRoles {
+            is_follower: true,
+            is_subscriber: true,
+            ..Default::default()
+        };
+        let moderator = ChatAuthorRoles {
+            is_moderator: true,
+            ..Default::default()
+        };
+        let anchor = ChatAuthorRoles {
+            is_anchor: true,
+            ..Default::default()
+        };
+
+        let mut session_followers = HashSet::new();
+        session_followers.insert("u:new_follower".to_string());
+        let mut session_subscribers = HashSet::new();
+        session_subscribers.insert("u:new_sub".to_string());
+
+        let no_keys: Vec<String> = Vec::new();
+        let new_follower_keys = vec!["u:new_follower".to_string()];
+        let new_sub_keys = vec!["u:new_sub".to_string()];
+
+        // (false, false) -> everyone passes
+        for roles in [regular, follower, subscriber, both_roles, moderator, anchor] {
+            assert!(should_allow_chat_audience(
+                false,
+                false,
+                roles,
+                &no_keys,
+                &session_followers,
+                &session_subscribers,
+            ));
+        }
+
+        // (true, false) -> only followers (+ session followers, mod, anchor)
+        assert!(!should_allow_chat_audience(
+            true,
+            false,
+            regular,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(!should_allow_chat_audience(
+            true,
+            false,
+            subscriber,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            false,
+            follower,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            false,
+            regular,
+            &new_follower_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            false,
+            moderator,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            false,
+            anchor,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+
+        // (false, true) -> only paid subscribers (+ session subscribers, mod, anchor)
+        assert!(!should_allow_chat_audience(
+            false,
+            true,
+            regular,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(!should_allow_chat_audience(
+            false,
+            true,
+            follower,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            false,
+            true,
+            subscriber,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            false,
+            true,
+            regular,
+            &new_sub_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            false,
+            true,
+            moderator,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            false,
+            true,
+            anchor,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+
+        // (true, true) -> follower OR paid subscriber (+ mod, anchor); regular blocked
+        assert!(!should_allow_chat_audience(
+            true,
+            true,
+            regular,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            true,
+            follower,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            true,
+            subscriber,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            true,
+            both_roles,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            true,
+            moderator,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+        assert!(should_allow_chat_audience(
+            true,
+            true,
+            anchor,
+            &no_keys,
+            &session_followers,
+            &session_subscribers,
+        ));
+    }
+
+    #[test]
+    fn like_milestone_tracker_edge_cases() {
+        // 1. Mid-stream join at 3420 likes does not fire retroactive alerts
+        let every_cfg = LikeTrackerConfig {
+            enabled: true,
+            mode: LikeAlertMode::Every,
+            milestones: vec![500, 1000, 2000, 5000],
+            every_step: 500,
+        };
+        let mut tracker = LikeMilestoneTracker::new();
+        assert_eq!(tracker.observe(3420, &every_cfg), None);
+        assert_eq!(tracker.high_water_mark(), Some(3420));
+        assert_eq!(tracker.next_target(), Some(3500));
+        assert_eq!(tracker.observe(3499, &every_cfg), None);
+        assert_eq!(tracker.observe(3512, &every_cfg), Some(3500));
+        assert_eq!(tracker.next_target(), Some(4000));
+
+        let milestones_cfg = LikeTrackerConfig {
+            enabled: true,
+            mode: LikeAlertMode::Milestones,
+            milestones: vec![500, 1000, 2000, 5000],
+            every_step: 500,
+        };
+        let mut m_tracker = LikeMilestoneTracker::new();
+        assert_eq!(m_tracker.observe(3420, &milestones_cfg), None);
+        assert_eq!(m_tracker.next_target(), Some(5000));
+        assert_eq!(m_tracker.observe(5010, &milestones_cfg), Some(5000));
+        assert_eq!(m_tracker.next_target(), None);
+
+        // 2. Batch jump (492 -> 507) triggers milestone 500 exactly once
+        let mut batch_tracker = LikeMilestoneTracker::new();
+        assert_eq!(batch_tracker.observe(492, &every_cfg), None);
+        assert_eq!(batch_tracker.observe(507, &every_cfg), Some(500));
+        // 3. Out-of-order packet (507 -> 499 -> 510) does not re-trigger 500
+        assert_eq!(batch_tracker.observe(499, &every_cfg), None);
+        assert_eq!(batch_tracker.observe(510, &every_cfg), None);
+
+        // 4. Large burst (490 -> 1540 with Every(500)) coalesces to 1500 once, next target 2000
+        let mut burst_tracker = LikeMilestoneTracker::new();
+        assert_eq!(burst_tracker.observe(490, &every_cfg), None);
+        assert_eq!(burst_tracker.observe(1540, &every_cfg), Some(1500));
+        assert_eq!(burst_tracker.next_target(), Some(2000));
+        assert_eq!(burst_tracker.observe(1999, &every_cfg), None);
+        assert_eq!(burst_tracker.observe(2005, &every_cfg), Some(2000));
+
+        // 5. Live config change mid-stream does not spam already-passed milestones
+        let mut live_cfg_tracker = LikeMilestoneTracker::new();
+        assert_eq!(live_cfg_tracker.observe(1200, &milestones_cfg), None);
+        let updated_cfg = LikeTrackerConfig {
+            enabled: true,
+            mode: LikeAlertMode::Milestones,
+            milestones: vec![100, 500, 800, 1000, 1500, 2500],
+            every_step: 300,
+        };
+        live_cfg_tracker.sync_config(&updated_cfg);
+        assert_eq!(live_cfg_tracker.next_target(), Some(1500));
+        assert_eq!(live_cfg_tracker.observe(1250, &updated_cfg), None);
+        assert_eq!(live_cfg_tracker.observe(1501, &updated_cfg), Some(1500));
+
+        // Reset clears high water mark
+        live_cfg_tracker.reset();
+        assert_eq!(live_cfg_tracker.high_water_mark(), None);
+        assert_eq!(live_cfg_tracker.next_target(), None);
+    }
+
+    #[test]
+    fn core_handles_live_audience_filter_and_high_priority_like_alerts() {
+        let (path, dir) = temp_config("audience-and-likes");
+        let core = Core::new(path, Some(dir.join("missing-model")), true).unwrap();
+
+        let mut settings = core.settings();
+        settings.cooldown_secs = 0;
+        settings.chat_only_followers = true;
+        settings.chat_only_subscribers = false;
+        settings.like_alerts_enabled = true;
+        settings.like_alert_mode = LikeAlertMode::Every;
+        settings.like_every_step = 500;
+        settings.like_alert_template = "Stream reached {likes} likes!".into();
+        core.update_settings(settings).unwrap();
+
+        // Non-follower chat is blocked
+        core.handle_live_event(LiveEvent::Chat {
+            timestamp: 1,
+            msg_id: None,
+            user: LiveUser {
+                user_id: "10".into(),
+                unique_id: "viewer10".into(),
+                nickname: "Viewer10".into(),
+                ..Default::default()
+            },
+            comment: "hello world".into(),
+            emotes: vec![],
+            is_follower: false,
+            is_subscriber: false,
+            is_moderator: false,
+            is_anchor: false,
+        });
+        assert_eq!(core.state().queue.items.len(), 0);
+        assert_eq!(core.state().stats.filtered, 1);
+
+        // User follows live -> cached immediately -> subsequent chat passes
+        core.handle_live_event(LiveEvent::Follow {
+            timestamp: 2,
+            msg_id: None,
+            user: LiveUser {
+                user_id: "10".into(),
+                unique_id: "viewer10".into(),
+                nickname: "Viewer10".into(),
+                ..Default::default()
+            },
+        });
+        core.handle_live_event(LiveEvent::Chat {
+            timestamp: 3,
+            msg_id: None,
+            user: LiveUser {
+                user_id: "10".into(),
+                unique_id: "viewer10".into(),
+                nickname: "Viewer10".into(),
+                ..Default::default()
+            },
+            comment: "now following".into(),
+            emotes: vec![],
+            is_follower: false,
+            is_subscriber: false,
+            is_moderator: false,
+            is_anchor: false,
+        });
+        assert_eq!(core.state().queue.items.len(), 1);
+        assert_eq!(core.state().queue.items[0].kind, "chat");
+
+        // Gifts are NOT blocked even when audience filter is active
+        core.handle_live_event(LiveEvent::Gift {
+            timestamp: 4,
+            msg_id: None,
+            user: LiveUser {
+                user_id: "99".into(),
+                unique_id: "stranger".into(),
+                nickname: "Stranger".into(),
+                ..Default::default()
+            },
+            gift_id: 1,
+            gift_name: "Rose".into(),
+            gift_image_url: String::new(),
+            diamond_count: 5,
+            repeat_count: 1,
+            streaking: false,
+            total_diamonds: 5,
+            group_id: "g1".into(),
+            receiver: None,
+        });
+        assert_eq!(core.state().queue.items.len(), 2);
+
+        // Like events: seed at 990 (no alert), then jump to 1007 -> high-priority "1000" alert!
+        core.handle_live_event(LiveEvent::Like {
+            timestamp: 5,
+            msg_id: None,
+            user: LiveUser::default(),
+            like_count: 5,
+            total_like_count: 990,
+        });
+        assert_eq!(core.state().queue.items.len(), 2);
+
+        core.handle_live_event(LiveEvent::Like {
+            timestamp: 6,
+            msg_id: None,
+            user: LiveUser::default(),
+            like_count: 17,
+            total_like_count: 1007,
+        });
+        let queue_items = core.state().queue.items;
+        assert_eq!(queue_items.len(), 3);
+        let like_item = queue_items.iter().find(|i| i.kind == "like").unwrap();
+        assert_eq!(like_item.priority, Priority::High);
+        assert_eq!(like_item.text, "Stream reached 1000 likes!");
+        assert_eq!(like_item.raw, "1000 likes");
+
+        // Disconnect clears session caches and resets like tracker
+        core.disconnect();
+        assert!(core.audience_session.lock().unwrap().followers.is_empty());
+        assert_eq!(core.like_tracker.lock().unwrap().high_water_mark(), None);
 
         let _ = std::fs::remove_dir_all(dir);
     }

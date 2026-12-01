@@ -299,7 +299,7 @@ Prerequisites:
 powershell -ExecutionPolicy Bypass -File .\.agents\skills\android-apk-build\scripts\build-apk.ps1
 ```
 
-The script automatically builds the frontend, cross-compiles the Rust release `cdylib`, bundles `libc++_shared.so`, runs Gradle assembly, and copies the signed APK to `release/yapper-v0.0.4-arm64.apk`.
+The script automatically builds the frontend, cross-compiles the Rust release `cdylib`, bundles `libc++_shared.so`, runs Gradle assembly, and copies the signed APK to `release/yapper-v0.0.5-arm64.apk`.
 
 #### Manual Step-by-Step Build
 
@@ -330,7 +330,7 @@ cd apps\tiktok-tts-app\gen\android
 cd ..\..\..
 ```
 
-The resulting signed APK is saved to `apps/tiktok-tts-app/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk` and copied to `release/yapper-v0.0.4-arm64.apk`.
+The resulting signed APK is saved to `apps/tiktok-tts-app/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk` and copied to `release/yapper-v0.0.5-arm64.apk`.
 
 
 ## Releases and CI
@@ -340,7 +340,7 @@ The resulting signed APK is saved to `apps/tiktok-tts-app/gen/android/app/build/
 Ubuntu 24.04 because the prebuilt ONNX Runtime requires glibc 2.38 or newer.
 
 The workflow only builds when the pushed commit message contains the version from
-`Cargo.toml` (for example `Release v0.0.4`) or when a matching `v<version>` tag is pushed.
+`Cargo.toml` (for example `Release v0.0.5`) or when a matching `v<version>` tag is pushed.
 `workflow_dispatch` always builds. Tags additionally publish a GitHub release with every
 artifact. The version gate fails early if `Cargo.toml`, `tauri.conf.json`, or the UI
 package versions disagree.
@@ -349,10 +349,10 @@ To cut a release:
 
 ```bash
 # bump the version in Cargo.toml, tauri.conf.json, ui/package.json and ui/package-lock.json
-git commit -am "Release v0.0.4"
+git commit -am "Release v0.0.5"
 git push origin main
-git tag -a v0.0.4 -m "Yapper v0.0.4"
-git push origin v0.0.4
+git tag -a v0.0.5 -m "Yapper v0.0.5"
+git push origin v0.0.5
 ```
 
 The Android artifact is a debug-signed APK for testing; configure a keystore to sign a

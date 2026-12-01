@@ -20,6 +20,8 @@
   --blue-soft: rgba(125, 211, 252, 0.12);
   --violet: #c4b5fd;
   --violet-soft: rgba(196, 181, 253, 0.12);
+  --rose: #fb7185;
+  --rose-soft: rgba(251, 113, 133, 0.14);
   --radius: 16px;
   --font: "Inter", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -313,6 +315,11 @@ button {
   color: var(--violet);
   border-color: rgba(196, 181, 253, 0.28);
   background: var(--violet-soft);
+}
+.badge-rose {
+  color: var(--rose);
+  border-color: rgba(251, 113, 133, 0.32);
+  background: var(--rose-soft);
 }
 .badge-muted {
   color: var(--muted);
@@ -737,6 +744,47 @@ button {
   width: 15px;
   height: 15px;
   accent-color: var(--mint);
+  flex-shrink: 0;
+}
+
+.filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 11px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.filter-group-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--mint);
+}
+
+.filter-group .hint {
+  margin-top: 0;
+}
+
+.like-alerts-config {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.input-invalid {
+  border-color: rgba(248, 113, 113, 0.65) !important;
+  box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.12) !important;
+}
+
+.hint-error {
+  color: var(--red) !important;
 }
 
 .now-heading {

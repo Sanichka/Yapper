@@ -16,6 +16,8 @@ pub struct LiveUser {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_moderator: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_anchor: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_subscriber: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_follower: Option<bool>,
@@ -89,6 +91,14 @@ pub enum LiveEvent {
         user: LiveUser,
         comment: String,
         emotes: Vec<Emote>,
+        #[serde(default)]
+        is_follower: bool,
+        #[serde(default)]
+        is_subscriber: bool,
+        #[serde(default)]
+        is_moderator: bool,
+        #[serde(default)]
+        is_anchor: bool,
     },
     Gift {
         timestamp: i64,
@@ -275,6 +285,10 @@ mod tests {
             },
             comment: "hi".into(),
             emotes: vec![],
+            is_follower: false,
+            is_subscriber: false,
+            is_moderator: false,
+            is_anchor: false,
         };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "chat");

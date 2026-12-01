@@ -7,6 +7,7 @@ import type {
   AppConfig,
   AppStateDto,
   ConnStatus,
+  LikeAlertMode,
   ModelProgressEvent,
   ServerEvent,
   TtsSettings,
@@ -155,6 +156,34 @@ function applyUiLanguageTexts(): void {
   $("#min-gift-label").textContent = tr.filters.minGiftDiamonds;
   $("#blacklist-label").textContent = tr.filters.blacklist;
   $<HTMLTextAreaElement>("#blacklist").placeholder = tr.filters.blacklistPlaceholder;
+
+  // Audience filter & like alerts
+  $("#audience-filter-title").textContent = tr.filters.audienceTitle;
+  $("#chat-only-followers-label").textContent = tr.filters.chatOnlyFollowers;
+  $("#chat-only-subscribers-label").textContent = tr.filters.chatOnlySubscribers;
+  updateAudienceFilterHint();
+
+  $("#like-alerts-title").textContent = tr.filters.likeAlertsTitle;
+  $("#like-alerts-enabled-label").textContent = tr.filters.likeAlertsEnabled;
+  $("#like-alert-mode-label").textContent = tr.filters.likeAlertMode;
+  const likeModeSelect = $<HTMLSelectElement>("#like-alert-mode");
+  const optMilestones = likeModeSelect.querySelector<HTMLOptionElement>(
+    'option[value="milestones"]',
+  );
+  const optEvery = likeModeSelect.querySelector<HTMLOptionElement>(
+    'option[value="every"]',
+  );
+  if (optMilestones) optMilestones.textContent = tr.filters.likeModeMilestones;
+  if (optEvery) optEvery.textContent = tr.filters.likeModeEvery;
+  $("#like-milestones-label").textContent = tr.filters.likeMilestonesLabel;
+  $<HTMLInputElement>("#like-milestones").placeholder =
+    tr.filters.likeMilestonesPlaceholder;
+  $("#like-every-step-label").textContent = tr.filters.likeEveryStepLabel;
+  $("#like-template-label").textContent = tr.filters.likeTemplateLabel;
+  $("#like-placeholders-label").textContent = tr.filters.placeholders;
+  $<HTMLInputElement>("#like-alert-template").placeholder =
+    tr.filters.likeTemplatePlaceholder;
+  updateLikeAlertControls();
 
   // App settings card
   $("#app-settings-title").textContent = tr.appSettings.title;
@@ -755,6 +784,27 @@ function renderSettings(force: boolean): void {
   setValue("#blacklist", settings.blacklist.join("\n"));
   $<HTMLInputElement>("#read-gifts").checked = settings.readGifts;
   $<HTMLInputElement>("#transliterate").checked = settings.transliterate;
+  $<HTMLInputElement>("#chat-only-followers").checked = Boolean(
+    settings.chatOnlyFollowers,
+  );
+  $<HTMLInputElement>("#chat-only-subscribers").checked = Boolean(
+    settings.chatOnlySubscribers,
+  );
+  $<HTMLInputElement>("#like-alerts-enabled").checked = Boolean(
+    settings.likeAlertsEnabled,
+  );
+  setValue("#like-alert-mode", settings.likeAlertMode === "every" ? "every" : "milestones");
+  setValue(
+    "#like-milestones",
+    (settings.likeMilestones ?? [500, 1000, 2000, 5000, 10000]).join(", "),
+  );
+  setValue("#like-every-step", String(settings.likeEveryStep ?? 500));
+  setValue(
+    "#like-alert-template",
+    settings.likeAlertTemplate ?? "{likes} likes on stream!",
+  );
+  updateAudienceFilterHint();
+  updateLikeAlertControls();
   if (force) {
     $("#save-hint").textContent = t().saveState.saved;
   }
@@ -987,13 +1037,16 @@ function bind(): void {
   });
 
   const settingsSelector =
-    "#language, #voice, #speed, #volume, #template, #gift-template, #max-len, #cooldown, #min-gift, #blacklist, #read-gifts, #transliterate";
+    "#language, #voice, #speed, #volume, #template, #gift-template, #max-len, #cooldown, #min-gift, #blacklist, #read-gifts, #transliterate, #chat-only-followers, #chat-only-subscribers, #like-alerts-enabled, #like-alert-mode, #like-milestones, #like-every-step, #like-alert-template";
   document.querySelectorAll(settingsSelector).forEach((element) => {
     element.addEventListener("input", () => {
       if (element.id === "speed") updateSpeedLabel();
       if (element.id === "volume") {
         updateVolumeLabel();
         player.setVolume(Number($<HTMLInputElement>("#volume").value));
+      }
+      if (element.id === "like-milestones" || element.id === "like-every-step") {
+        updateLikeAlertControls();
       }
       markSettingsDirty();
     });
@@ -1009,10 +1062,31 @@ function bind(): void {
         settingsRevision += 1;
         if (saveTimer) window.clearTimeout(saveTimer);
         void saveSettings();
+      } else if (
+        element.id === "chat-only-followers" ||
+        element.id === "chat-only-subscribers"
+      ) {
+        updateAudienceFilterHint();
+        settingsDirty = true;
+        settingsRevision += 1;
+        if (saveTimer) window.clearTimeout(saveTimer);
+        void saveSettings();
+      } else if (
+        element.id === "like-alerts-enabled" ||
+        element.id === "like-alert-mode"
+      ) {
+        updateLikeAlertControls();
+        settingsDirty = true;
+        settingsRevision += 1;
+        if (saveTimer) window.clearTimeout(saveTimer);
+        void saveSettings();
       } else {
         if (element.id === "volume") {
           updateVolumeLabel();
           player.setVolume(Number($<HTMLInputElement>("#volume").value));
+        }
+        if (element.id === "like-milestones" || element.id === "like-every-step") {
+          updateLikeAlertControls();
         }
         markSettingsDirty();
       }
@@ -1214,6 +1288,22 @@ function collectSettings(): TtsSettings {
   const volume = Number.isFinite(rawVolume)
     ? clamp(rawVolume, 0, 1)
     : (current?.volume ?? 1);
+  const parsedMilestones = parseLikeMilestones(
+    $<HTMLInputElement>("#like-milestones").value,
+  );
+  const fallbackMilestones =
+    current?.likeMilestones && current.likeMilestones.length > 0
+      ? current.likeMilestones
+      : [500, 1000, 2000, 5000, 10000];
+  const rawStep = Number($<HTMLInputElement>("#like-every-step").value);
+  const likeEveryStep = Math.max(
+    10,
+    Math.round(Number.isFinite(rawStep) && rawStep > 0 ? rawStep : (current?.likeEveryStep ?? 500)),
+  );
+  const likeAlertMode: LikeAlertMode =
+    $<HTMLSelectElement>("#like-alert-mode").value === "every"
+      ? "every"
+      : "milestones";
   return {
     language,
     voice: voice || current?.voice || "Bella",
@@ -1237,7 +1327,73 @@ function collectSettings(): TtsSettings {
       .filter(Boolean),
     readGifts: $<HTMLInputElement>("#read-gifts").checked,
     transliterate: $<HTMLInputElement>("#transliterate").checked,
+    chatOnlyFollowers: $<HTMLInputElement>("#chat-only-followers").checked,
+    chatOnlySubscribers: $<HTMLInputElement>("#chat-only-subscribers").checked,
+    likeAlertsEnabled: $<HTMLInputElement>("#like-alerts-enabled").checked,
+    likeAlertMode,
+    likeMilestones:
+      parsedMilestones.length > 0 ? parsedMilestones : fallbackMilestones,
+    likeEveryStep,
+    likeAlertTemplate: $<HTMLInputElement>("#like-alert-template").value,
   };
+}
+
+function parseLikeMilestones(raw: string): number[] {
+  const nums = raw
+    .split(/[\s,;]+/)
+    .map((token) => token.trim())
+    .filter(Boolean)
+    .map((token) => Number(token))
+    .filter((n) => Number.isFinite(n) && Number.isInteger(n) && n > 0);
+  return Array.from(new Set(nums)).sort((a, b) => a - b);
+}
+
+function updateAudienceFilterHint(): void {
+  const tr = t();
+  const followers = $<HTMLInputElement>("#chat-only-followers").checked;
+  const subscribers = $<HTMLInputElement>("#chat-only-subscribers").checked;
+  const hint = $("#audience-filter-hint");
+  if (!followers && !subscribers) {
+    hint.textContent = tr.filters.audienceHintAll;
+  } else if (followers && subscribers) {
+    hint.textContent = tr.filters.audienceHintBoth;
+  } else if (followers) {
+    hint.textContent = tr.filters.audienceHintFollowers;
+  } else {
+    hint.textContent = tr.filters.audienceHintSubscribers;
+  }
+}
+
+function updateLikeAlertControls(): void {
+  const tr = t();
+  const enabled = $<HTMLInputElement>("#like-alerts-enabled").checked;
+  const mode = $<HTMLSelectElement>("#like-alert-mode").value;
+  $("#like-alerts-config").classList.toggle("hidden", !enabled);
+  $("#like-milestones-field").classList.toggle("hidden", mode === "every");
+  $("#like-every-field").classList.toggle("hidden", mode !== "every");
+
+  const milestonesInput = $<HTMLInputElement>("#like-milestones");
+  const milestonesHint = $("#like-milestones-hint");
+  const parsed = parseLikeMilestones(milestonesInput.value);
+  const invalidMilestones =
+    enabled && mode !== "every" && parsed.length === 0;
+  milestonesInput.classList.toggle("input-invalid", invalidMilestones);
+  milestonesHint.classList.toggle("hint-error", invalidMilestones);
+  milestonesHint.textContent = invalidMilestones
+    ? tr.filters.likeMilestonesInvalid
+    : tr.filters.likeMilestonesHint;
+
+  const stepInput = $<HTMLInputElement>("#like-every-step");
+  const rawStep = Number(stepInput.value);
+  const invalidStep =
+    enabled && mode === "every" && (!Number.isFinite(rawStep) || rawStep < 10);
+  stepInput.classList.toggle("input-invalid", invalidStep);
+  const effectiveStep = Number.isFinite(rawStep) && rawStep >= 10
+    ? Math.round(rawStep)
+    : 10;
+  const stepHint = $("#like-every-step-hint");
+  stepHint.classList.toggle("hint-error", invalidStep);
+  stepHint.textContent = tr.filters.likeEveryStepHint(effectiveStep);
 }
 
 function updateSpeedLabel(): void {
@@ -1305,6 +1461,8 @@ function kindLabel(kind: string): string {
       return tr.kinds.chat;
     case "gift":
       return tr.kinds.gift;
+    case "like":
+      return tr.kinds.like;
     case "test":
       return tr.kinds.test;
     case "follow":
@@ -1322,6 +1480,8 @@ function kindClass(kind: string): string {
   switch (kind) {
     case "gift":
       return "badge-amber";
+    case "like":
+      return "badge-rose";
     case "follow":
       return "badge-blue";
     case "share":
@@ -1509,6 +1669,40 @@ function shell(): string {
             <span id="blacklist-label" class="field-label">Blacklist words</span>
             <textarea id="blacklist" class="input textarea" rows="2" placeholder="one per line"></textarea>
           </label>
+          <div class="filter-group" id="audience-filter-group">
+            <div id="audience-filter-title" class="filter-group-title">Audience filter</div>
+            <label class="check"><input id="chat-only-followers" type="checkbox"> <span id="chat-only-followers-label">Followers only</span></label>
+            <label class="check"><input id="chat-only-subscribers" type="checkbox"> <span id="chat-only-subscribers-label">Paid subscribers only</span></label>
+            <p id="audience-filter-hint" class="hint">When both are unchecked, everyone's chat is read. Check one or both to allow only selected groups.</p>
+          </div>
+          <div class="filter-group" id="like-alerts-group">
+            <div id="like-alerts-title" class="filter-group-title">Like milestone alerts</div>
+            <label class="check"><input id="like-alerts-enabled" type="checkbox"> <span id="like-alerts-enabled-label">Announce stream like milestones</span></label>
+            <div id="like-alerts-config" class="like-alerts-config hidden">
+              <label class="field">
+                <span id="like-alert-mode-label" class="field-label">Trigger mode</span>
+                <select id="like-alert-mode" class="select">
+                  <option value="milestones">Specific milestones (500, 1000, 2000…)</option>
+                  <option value="every">Every X likes (500, 1000, 1500…)</option>
+                </select>
+              </label>
+              <label class="field" id="like-milestones-field">
+                <span id="like-milestones-label" class="field-label">Milestones (comma-separated)</span>
+                <input id="like-milestones" class="input" type="text" placeholder="500, 1000, 2000, 5000, 10000" autocomplete="off" spellcheck="false">
+                <span id="like-milestones-hint" class="hint">Positive numbers separated by commas.</span>
+              </label>
+              <label class="field hidden" id="like-every-field">
+                <span id="like-every-step-label" class="field-label">Every X likes</span>
+                <input id="like-every-step" class="input" type="number" min="10" step="50" value="500">
+                <span id="like-every-step-hint" class="hint">Fires at 500, 1000, 1500… (min 10)</span>
+              </label>
+              <label class="field">
+                <span id="like-template-label" class="field-label">Like alert template</span>
+                <input id="like-alert-template" class="input" maxlength="300" placeholder="{likes} likes on stream!">
+              </label>
+              <p class="hint"><span id="like-placeholders-label">Placeholders:</span> <code>{likes}</code></p>
+            </div>
+          </div>
         </div>
       </details>
 

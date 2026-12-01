@@ -113,6 +113,31 @@ export const I18N = {
       minGiftDiamonds: "Minimum gift diamonds",
       blacklist: "Blacklist words",
       blacklistPlaceholder: "one per line",
+      audienceTitle: "Audience filter",
+      chatOnlyFollowers: "Followers only",
+      chatOnlySubscribers: "Paid subscribers only",
+      audienceHintAll:
+        "When both are unchecked, everyone's chat is read. Check one or both to allow only selected groups.",
+      audienceHintFollowers: "Only followers (plus host & mods) are read in chat.",
+      audienceHintSubscribers:
+        "Only paid LIVE subscribers (plus host & mods) are read in chat.",
+      audienceHintBoth:
+        "Followers or paid LIVE subscribers (plus host & mods) are read in chat.",
+      likeAlertsTitle: "Like milestone alerts",
+      likeAlertsEnabled: "Announce stream like milestones",
+      likeAlertMode: "Trigger mode",
+      likeModeMilestones: "Specific milestones (500, 1000, 2000…)",
+      likeModeEvery: "Every X likes (500, 1000, 1500…)",
+      likeMilestonesLabel: "Milestones (comma-separated)",
+      likeMilestonesPlaceholder: "500, 1000, 2000, 5000, 10000",
+      likeMilestonesHint: "Positive numbers separated by commas.",
+      likeMilestonesInvalid:
+        "Enter at least one positive number (e.g. 500, 1000, 2000).",
+      likeEveryStepLabel: "Every X likes",
+      likeEveryStepHint: (step: number) =>
+        `Fires at ${step}, ${step * 2}, ${step * 3}… (min 10)`,
+      likeTemplateLabel: "Like alert template",
+      likeTemplatePlaceholder: "{likes} likes on stream!",
     },
     appSettings: {
       title: "App settings",
@@ -165,6 +190,7 @@ export const I18N = {
     kinds: {
       chat: "CHAT",
       gift: "GIFT",
+      like: "LIKES",
       test: "TEST",
       follow: "FOLLOW",
       share: "SHARE",
@@ -281,6 +307,32 @@ export const I18N = {
       minGiftDiamonds: "Мін. алмазів подарунка",
       blacklist: "Чорний список слів",
       blacklistPlaceholder: "по одному в рядок",
+      audienceTitle: "Фільтр аудиторії",
+      chatOnlyFollowers: "Тільки фоловери",
+      chatOnlySubscribers: "Тільки платні підписники",
+      audienceHintAll:
+        "Коли обидва пункти вимкнені, озвучується чат усіх глядачів. Позначте один або обидва, щоб дозволити лише обрані групи.",
+      audienceHintFollowers:
+        "У чаті озвучуються лише фоловери (а також ведучий і модератори).",
+      audienceHintSubscribers:
+        "У чаті озвучуються лише платні LIVE-підписники (а також ведучий і модератори).",
+      audienceHintBoth:
+        "У чаті озвучуються фоловери або платні LIVE-підписники (а також ведучий і модератори).",
+      likeAlertsTitle: "Сповіщення про лайки",
+      likeAlertsEnabled: "Озвучувати позначки лайків ефіру",
+      likeAlertMode: "Режим спрацювання",
+      likeModeMilestones: "Конкретні позначки (500, 1000, 2000…)",
+      likeModeEvery: "Кожні X лайків (500, 1000, 1500…)",
+      likeMilestonesLabel: "Позначки лайків (через кому)",
+      likeMilestonesPlaceholder: "500, 1000, 2000, 5000, 10000",
+      likeMilestonesHint: "Додатні числа через кому.",
+      likeMilestonesInvalid:
+        "Введіть щонайменше одне додатне число (напр. 500, 1000, 2000).",
+      likeEveryStepLabel: "Кожні X лайків",
+      likeEveryStepHint: (step: number) =>
+        `Спрацьовує на ${step}, ${step * 2}, ${step * 3}… (мін. 10)`,
+      likeTemplateLabel: "Шаблон сповіщення про лайки",
+      likeTemplatePlaceholder: "На стрімі вже {likes} лайків!",
     },
     appSettings: {
       title: "Налаштування додатку",
@@ -333,6 +385,7 @@ export const I18N = {
     kinds: {
       chat: "ЧАТ",
       gift: "ГІФТ",
+      like: "ЛАЙКИ",
       test: "ТЕСТ",
       follow: "ПІДПИСКА",
       share: "РЕПОСТ",

@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kittentts_rs::text::TtsSettings;
+pub use kittentts_rs::text::{
+    sanitize_like_milestones, LikeAlertMode, TtsSettings, DEFAULT_LIKE_ALERT_TEMPLATE,
+    DEFAULT_LIKE_EVERY_STEP, DEFAULT_LIKE_MILESTONES, MIN_LIKE_EVERY_STEP,
+};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT: u16 = 8787;
@@ -65,6 +68,14 @@ impl PersistedConfig {
                     };
                     config.volume = clamped;
                     config.settings.volume = clamped;
+                    config.settings.like_milestones =
+                        sanitize_like_milestones(config.settings.like_milestones);
+                    config.settings.like_every_step =
+                        config.settings.like_every_step.max(MIN_LIKE_EVERY_STEP);
+                    if config.settings.like_alert_template.trim().is_empty() {
+                        config.settings.like_alert_template =
+                            DEFAULT_LIKE_ALERT_TEMPLATE.to_string();
+                    }
                     config
                 }
                 Err(error) => {
@@ -319,5 +330,54 @@ mod tests {
         assert!(config.lan_enabled);
         assert!((config.settings.volume - 1.0).abs() < f32::EPSILON);
         assert!((config.volume - 1.0).abs() < f32::EPSILON);
+        assert!(!config.settings.chat_only_followers);
+        assert!(!config.settings.chat_only_subscribers);
+        assert!(!config.settings.like_alerts_enabled);
+        assert_eq!(config.settings.like_alert_mode, LikeAlertMode::Milestones);
+        assert_eq!(
+            config.settings.like_milestones,
+            DEFAULT_LIKE_MILESTONES.to_vec()
+        );
+        assert_eq!(config.settings.like_every_step, DEFAULT_LIKE_EVERY_STEP);
+        assert_eq!(
+            config.settings.like_alert_template,
+            DEFAULT_LIKE_ALERT_TEMPLATE
+        );
+    }
+
+    #[test]
+    fn load_sanitizes_like_alert_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "yapper-config-sanitize-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let raw = r#"{
+          "username": "creator",
+          "settings": {
+            "chatOnlyFollowers": true,
+            "chatOnlySubscribers": false,
+            "likeAlertsEnabled": true,
+            "likeAlertMode": "every",
+            "likeMilestones": [2000, 0, 500, 2000, 1000, 0],
+            "likeEveryStep": 3,
+            "likeAlertTemplate": "   "
+          }
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let loaded = PersistedConfig::load(&path);
+        assert!(loaded.settings.chat_only_followers);
+        assert!(!loaded.settings.chat_only_subscribers);
+        assert!(loaded.settings.like_alerts_enabled);
+        assert_eq!(loaded.settings.like_alert_mode, LikeAlertMode::Every);
+        assert_eq!(loaded.settings.like_milestones, vec![500, 1000, 2000]);
+        assert_eq!(loaded.settings.like_every_step, MIN_LIKE_EVERY_STEP);
+        assert_eq!(
+            loaded.settings.like_alert_template,
+            DEFAULT_LIKE_ALERT_TEMPLATE
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

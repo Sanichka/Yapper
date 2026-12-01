@@ -29,6 +29,39 @@ fn default_volume() -> f32 {
     1.0
 }
 
+pub const MIN_LIKE_EVERY_STEP: u64 = 10;
+pub const DEFAULT_LIKE_EVERY_STEP: u64 = 500;
+pub const DEFAULT_LIKE_MILESTONES: [u64; 5] = [500, 1000, 2000, 5000, 10000];
+pub const DEFAULT_LIKE_ALERT_TEMPLATE: &str = "{likes} likes on stream!";
+
+fn default_like_milestones() -> Vec<u64> {
+    DEFAULT_LIKE_MILESTONES.to_vec()
+}
+
+fn default_like_every_step() -> u64 {
+    DEFAULT_LIKE_EVERY_STEP
+}
+
+fn default_like_alert_template() -> String {
+    DEFAULT_LIKE_ALERT_TEMPLATE.to_string()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LikeAlertMode {
+    #[default]
+    Milestones,
+    Every,
+}
+
+/// Removes zero values, sorts ascending, and deduplicates like milestone targets.
+pub fn sanitize_like_milestones(milestones: Vec<u64>) -> Vec<u64> {
+    let mut cleaned: Vec<u64> = milestones.into_iter().filter(|&m| m > 0).collect();
+    cleaned.sort_unstable();
+    cleaned.dedup();
+    cleaned
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TtsSettings {
@@ -52,6 +85,27 @@ pub struct TtsSettings {
     pub gift_template: String,
     /// Ignore gifts worth fewer than this many diamonds.
     pub min_gift_diamonds: u64,
+    /// Restrict chat TTS to followers (when combined with `chat_only_subscribers`, allows either).
+    #[serde(default)]
+    pub chat_only_followers: bool,
+    /// Restrict chat TTS to paid LIVE subscribers (when combined with `chat_only_followers`, allows either).
+    #[serde(default)]
+    pub chat_only_subscribers: bool,
+    /// Enable high-priority spoken alerts for stream like milestones / intervals.
+    #[serde(default)]
+    pub like_alerts_enabled: bool,
+    /// Milestone list vs. recurring interval mode.
+    #[serde(default)]
+    pub like_alert_mode: LikeAlertMode,
+    /// Specific cumulative like counts to announce.
+    #[serde(default = "default_like_milestones")]
+    pub like_milestones: Vec<u64>,
+    /// Repeat interval for `LikeAlertMode::Every` (clamped to `>= 10`).
+    #[serde(default = "default_like_every_step")]
+    pub like_every_step: u64,
+    /// Spoken alert template supporting `{likes}`.
+    #[serde(default = "default_like_alert_template")]
+    pub like_alert_template: String,
 }
 
 impl Default for TtsSettings {
@@ -69,6 +123,13 @@ impl Default for TtsSettings {
             read_gifts: true,
             gift_template: "{user} sent {count} {gift}".into(),
             min_gift_diamonds: 1,
+            chat_only_followers: false,
+            chat_only_subscribers: false,
+            like_alerts_enabled: false,
+            like_alert_mode: LikeAlertMode::Milestones,
+            like_milestones: default_like_milestones(),
+            like_every_step: default_like_every_step(),
+            like_alert_template: default_like_alert_template(),
         }
     }
 }
@@ -198,6 +259,37 @@ impl TextPipeline {
         let (spoken, transliterated) = maybe_transliterate(&line, language, settings.transliterate);
         Ok(Prepared {
             raw: format!("{clean_gift} x{count}"),
+            spoken,
+            language: language.into(),
+            truncated: false,
+            transliterated,
+        })
+    }
+
+    pub fn prepare_like_alert(
+        &self,
+        settings: &TtsSettings,
+        milestone: u64,
+    ) -> Result<Prepared, FilterReason> {
+        let template = if settings.like_alert_template.trim().is_empty() {
+            DEFAULT_LIKE_ALERT_TEMPLATE
+        } else {
+            settings.like_alert_template.as_str()
+        };
+        let milestone_str = milestone.to_string();
+        let line = if template.contains("{likes}") {
+            template.replace("{likes}", &milestone_str)
+        } else {
+            format!("{} {}", template.trim(), milestone_str)
+        };
+        let line = strip_emotes(&line);
+        if line.is_empty() {
+            return Err(FilterReason::Empty);
+        }
+        let language = resolve_language(&settings.language, &line);
+        let (spoken, transliterated) = maybe_transliterate(&line, language, settings.transliterate);
+        Ok(Prepared {
+            raw: format!("{milestone} likes"),
             spoken,
             language: language.into(),
             truncated: false,

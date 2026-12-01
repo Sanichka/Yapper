@@ -41,6 +41,8 @@ export interface EngineStatus {
   threads: number;
 }
 
+export type LikeAlertMode = "milestones" | "every";
+
 export interface TtsSettings {
   language: string;
   voice: string;
@@ -54,6 +56,13 @@ export interface TtsSettings {
   readGifts: boolean;
   giftTemplate: string;
   minGiftDiamonds: number;
+  chatOnlyFollowers: boolean;
+  chatOnlySubscribers: boolean;
+  likeAlertsEnabled: boolean;
+  likeAlertMode: LikeAlertMode;
+  likeMilestones: number[];
+  likeEveryStep: number;
+  likeAlertTemplate: string;
 }
 
 export interface QueueItem {
